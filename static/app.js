@@ -701,32 +701,54 @@ function closeAuditModal() {
   if (modal) modal.hidden = true;
 }
 
-async function retryAuditRecord(recordKey, auditId) {
-  await postJson("/api/ui/spoolman/retry", { record_key: recordKey });
-  await tick();
-  if (auditId) await openAuditModal(auditId);
+let auditActionBusy = false;
+function setAuditActionBusy(busy) {
+  auditActionBusy = busy;
+  document.querySelectorAll(".audit-fix-btn, .audit-retry-btn").forEach((button) => { button.disabled = busy; });
+}
+
+async function retryAuditRecord(recordKey, auditId, button) {
+  if (auditActionBusy) return;
+  setAuditActionBusy(true);
+  if (button) button.disabled = true;
+  let notice;
+  try {
+    const payload = await postJson("/api/ui/spoolman/retry", { record_key: recordKey });
+    const result = payload.result || payload;
+    const status = (result.retry || {}).status;
+    notice = AuditActions.retryMessage(status);
+    try { await tick(); } catch (error) { console.warn("Could not refresh state after sync", error); }
+  } catch (error) {
+    notice = `Sync could not be completed: ${error?.message || String(error)}`;
+  } finally {
+    setAuditActionBusy(false);
+  }
+  if (auditId) {
+    auditModalNotices.set(auditId, notice);
+    await openAuditModal(auditId);
+  } else {
+    window.alert(notice);
+  }
 }
 
 async function fixAuditSpool(audit, spoolId, missingMm, button) {
   const amount = Number(missingMm);
-  if (!Number.isFinite(amount) || amount <= 0) return;
+  if (auditActionBusy || !Number.isFinite(amount) || amount <= 0) return;
   if (!confirm(`Deduct the confirmed missing ${auditFixLengthMm(amount)} from Spoolman spool #${spoolId}?\n\nThe app will check its current used_length immediately before sending this correction. If the shortfall changed, it will not write anything.`)) return;
+  setAuditActionBusy(true);
   button.disabled = true;
   button.textContent = "Checking…";
   try {
     const payload = await postJson("/api/ui/spoolman/audit-fix", {
-      audit_id: audit.audit_id,
-      spool_id: Number(spoolId),
-      expected_missing_mm: amount,
+      audit_id: audit.audit_id, spool_id: Number(spoolId), expected_missing_mm: amount,
     });
     const correction = (payload.result || payload).correction || {};
-    const status = correction.status === "synced"
-      ? "Audit correction sent. Final inventory evidence was refreshed."
-      : "The correction was not needed; final inventory evidence was refreshed.";
-    auditModalNotices.set(audit.audit_id, status);
-    await tick();
+    auditModalNotices.set(audit.audit_id, AuditActions.correctionMessage(correction.status));
+    try { await tick(); } catch (error) { console.warn("Could not refresh state after correction", error); }
   } catch (error) {
-    auditModalNotices.set(audit.audit_id, error?.message || String(error));
+    auditModalNotices.set(audit.audit_id, `Correction could not be completed: ${error?.message || String(error)}`);
+  } finally {
+    setAuditActionBusy(false);
   }
   await openAuditModal(audit.audit_id);
 }
@@ -741,7 +763,9 @@ function renderAuditSpools(audit, remediation) {
   const snapshots = audit.snapshots || {};
   const before = snapshots.before || {};
   const after = snapshots.after || {};
-  const observed = (audit.observed || {}).spools || {};
+  const observed = (audit.completion_observed || audit.observed || {}).spools || {};
+  const checks = Array.isArray(audit.reconciliation_observations) ? audit.reconciliation_observations : [];
+  const latest = checks.length ? checks[checks.length - 1] : null;
   const remediationSpools = (remediation || {}).spools || {};
   const mappings = (audit.config || {}).slot_mappings || {};
   const ids = [...new Set([...Object.keys(before), ...Object.keys(after), ...Object.keys(observed)])].sort((a, b) => Number(a) - Number(b));
@@ -767,11 +791,16 @@ function renderAuditSpools(audit, remediation) {
     ]);
     const grid = el("div", { class: "audit-evidence-grid" }, [
       el("div", {}, [el("span", { text: "Before remaining" }), el("strong", { text: `${auditSnapshotValue(first, "remaining_length_mm", fmtMm)} · ${auditSnapshotValue(first, "remaining_weight_g", fmtG)}` })]),
-      el("div", {}, [el("span", { text: "After remaining" }), el("strong", { text: `${auditSnapshotValue(last, "remaining_length_mm", fmtMm)} · ${auditSnapshotValue(last, "remaining_weight_g", fmtG)}` })]),
+      el("div", {}, [el("span", { text: "Completion remaining" }), el("strong", { text: `${auditSnapshotValue(last, "remaining_length_mm", fmtMm)} · ${auditSnapshotValue(last, "remaining_weight_g", fmtG)}` })]),
       el("div", {}, [el("span", { text: "Expected deduction" }), el("strong", { text: auditMetric(metric.expected_mm) })]),
-      el("div", {}, [el("span", { text: "Observed used_length" }), el("strong", { text: auditMetric(metric.observed_mm) })]),
+      el("div", {}, [el("span", { text: "Completion used_length change" }), el("strong", { text: auditMetric(metric.observed_mm) })]),
     ]);
     const card = el("section", { class: "audit-spool-card" }, [head, grid]);
+    if (latest) {
+      const checked = (latest.snapshots || {})[id] || {};
+      const metric = ((latest.observed || {}).spools || {})[id] || {};
+      card.appendChild(el("div", { class: "audit-inline-warning", text: `Latest check ${fmtDateTime(latest.checked_at)}: used_length ${auditSnapshotValue(checked, "used_length_mm", fmtMm)} · change ${auditMetric(metric.observed_mm)}${(latest.unattributed_spools || []).includes(String(id)) ? " · intervening activity requires review" : ""}` }));
+    }
     const action = remediationSpools[id] || {};
     if (action.kind === "fixable_missing" && action.can_fix) {
       const button = el("button", {
@@ -796,7 +825,7 @@ function renderAuditSpools(audit, remediation) {
   return wrap;
 }
 
-function renderAuditTimeline(audit) {
+function renderAuditTimeline(audit, retryEligibility) {
   const events = Array.isArray(audit.events) ? audit.events : [];
   if (!events.length) return el("div", { class: "audit-empty", text: "No sync events were recorded." });
   const latestByKey = new Map();
@@ -812,13 +841,16 @@ function renderAuditTimeline(audit) {
       ]),
       el("span", { class: "status-chip", attrs: { "data-status": kind.key }, text: kind.label }),
     ]);
-    const retryable = ["failed", "pending", "skipped_invalid_spool", "skipped_unmapped", "dry_run"].includes(String(event.status || ""));
-    if (latestByKey.get(event.record_key) === index && event.phase !== "live" && event.phase !== "audit_fix" && retryable) {
+    const eligibility = (retryEligibility || {})[event.record_key] || {};
+    if (latestByKey.get(event.record_key) === index && eligibility.can_retry === true) {
       row.appendChild(el("button", {
-        class: "btn btn-secondary btn-mini",
+        class: "btn btn-secondary btn-mini audit-retry-btn",
+        attrs: { type: "button", ...(auditActionBusy ? { disabled: "disabled" } : {}) },
         text: "Sync now",
-        on: { click: () => retryAuditRecord(event.record_key, audit.audit_id) },
+        on: { click: (clickEvent) => retryAuditRecord(event.record_key, audit.audit_id, clickEvent.currentTarget) },
       }));
+    } else if (latestByKey.get(event.record_key) === index && ["failed", "pending", "skipped_invalid_spool", "skipped_unmapped", "dry_run", "sending", "timeout_uncertain", "conflict"].includes(event.status) && event.phase !== "live" && event.phase !== "audit_fix" && eligibility.reason) {
+      row.appendChild(el("span", { class: "audit-inline-warning", text: eligibility.reason }));
     }
     wrap.appendChild(row);
   });
@@ -836,6 +868,7 @@ async function openAuditModal(auditId) {
     const payload = await getJson(`/api/ui/audits/${encodeURIComponent(auditId)}`);
     const detail = payload.result || payload;
     const audit = detail.audit;
+    const retryEligibility = detail.retry_eligibility || {};
     const remediation = detail.remediation || {};
     $("auditModalTitle").textContent = audit.filename || "Print audit";
     $("auditModalSub").textContent = `${audit.result || "printing"} · ${fmtDateTime(audit.completed_at || audit.started_at)}`;
@@ -858,7 +891,7 @@ async function openAuditModal(auditId) {
       body.appendChild(el("ul", { class: "audit-warnings" }, audit.warnings.map((warning) => el("li", { text: warning }))));
     }
     body.appendChild(el("h4", { class: "audit-section-title", text: "Raw sync-event timeline" }));
-    body.appendChild(renderAuditTimeline(audit));
+    body.appendChild(renderAuditTimeline(audit, retryEligibility));
   } catch (error) {
     body.innerHTML = "";
     body.appendChild(el("div", { class: "audit-inline-warning", text: error?.message || String(error) }));
@@ -902,16 +935,15 @@ function renderPrintAudits(state) {
       el("span", { class: "chip chip-muted", text: "legacy — no audit verdict" }),
       el("span", { class: "status-chip", attrs: { "data-status": kind.key }, text: kind.label }),
     ]);
-    const retryable = ["failed", "pending", "skipped_invalid_spool", "skipped_unmapped", "dry_run"].includes(String(record.status || ""));
-    if (record.sync_phase !== "live" && kind.key !== "timeout" && retryable) {
+    if ((record.retry_eligibility || {}).can_retry === true) {
       row.appendChild(el("button", {
-        class: "btn btn-secondary btn-mini",
-        attrs: { type: "button" },
+        class: "btn btn-secondary btn-mini audit-retry-btn",
+        attrs: { type: "button", ...(auditActionBusy ? { disabled: "disabled" } : {}) },
         text: "Sync now",
-        on: { click: () => retryAuditRecord(record.record_key, null) },
+        on: { click: (event) => retryAuditRecord(record.record_key, null, event.currentTarget) },
       }));
     } else {
-      row.appendChild(el("span"));
+      row.appendChild(el("span", { text: (record.retry_eligibility || {}).reason || "" }));
     }
     wrap.appendChild(row);
   }
@@ -1127,7 +1159,7 @@ function renderWarnings(state) {
   const bar = $("warnBar");
   if (!bar) return;
   const status = state.spoolman_status || {};
-  const warning = String(status.moonraker_native_warning || "").trim();
+  const warning = [status.moonraker_native_warning, state.job_track_evidence_error, state.job_track_range_error, status.last_error].filter(Boolean).join(" · ");
   if (warning) {
     bar.hidden = false;
     bar.classList.add("danger");

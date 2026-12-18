@@ -4,7 +4,7 @@ import math
 from typing import Dict, Literal, Optional, Any
 import time
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 SlotId = Literal[
     "2A", "2B", "2C", "2D",
@@ -67,6 +67,9 @@ class SlotState(BaseModel):
 
 
 class AppState(BaseModel):
+    _loaded_snapshot: Optional[dict] = PrivateAttr(default=None)
+    job_track_start_config: Optional[dict] = None
+    job_track_start_key: str = ""
     active_slot: SlotId = "1A"
     auto_mode: bool = False
     slots: Dict[SlotId, SlotState]
@@ -113,6 +116,11 @@ class AppState(BaseModel):
     job_track_last_file_position: int = 0
     job_track_file_size: int = 0
     job_track_extruder_mode: str = "relative"
+    job_track_range_error: str = ""
+    job_track_evidence_error: str = ""
+    job_track_finalization_failures: int = 0
+    job_track_finalizing: bool = False
+    job_track_retractions: dict[str, float] = Field(default_factory=dict)
     job_track_last_e: float = 0.0
     job_track_parser_slot: str = ""
     job_track_parser_tail: str = ""

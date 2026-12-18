@@ -864,15 +864,15 @@ def test_audit_fix_refreshes_without_write_when_external_change_already_resolved
     inventory[1]["used_length"] += 100.0
     monkeypatch.setattr(appmod, "load_state", lambda: state)
 
-    result = appmod.api_ui_spoolman_audit_fix(
-        appmod.UiSpoolmanAuditFixRequest(
-            audit_id=audit["audit_id"], spool_id=1, expected_missing_mm=100.0,
+    with pytest.raises(appmod.HTTPException) as exc:
+        appmod.api_ui_spoolman_audit_fix(
+            appmod.UiSpoolmanAuditFixRequest(
+                audit_id=audit["audit_id"], spool_id=1, expected_missing_mm=100.0,
+            )
         )
-    ).result
-
-    assert result["correction"] == {"status": "not_needed", "missing_mm": 0.0}
+    assert exc.value.status_code == 409
     assert calls == [(1, 100.0)]
-    assert completed_audit()["verdict"] == "verified"
+    assert completed_audit()["verdict"] == "needs_attention"
 
 
 def test_audit_fix_blocks_missing_start_or_current_inventory_evidence(audit_env, monkeypatch):

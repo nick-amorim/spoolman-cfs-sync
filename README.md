@@ -61,8 +61,10 @@ The implementation is intentionally conservative:
 ## How It Works
 
 During a print, the app reads the executed G-code stream using Moonraker's
-`virtual_sdcard.file_position`. It parses positive extrusion moves and attributes
-them to the currently selected tool or CFS slot.
+`virtual_sdcard.file_position`. It attributes extrusion to the selected tool or
+CFS slot. Retraction creates a per-slot debt; subsequent reprime first pays that
+debt, while extrusion beyond it counts as filament use. The tracker handles
+relative and absolute extrusion, G92 resets, and split lines.
 
 Common Orca/Creality tool mapping:
 
@@ -73,7 +75,18 @@ T2 -> 1C
 T3 -> 1D
 ```
 
-Direct slot-style tool commands such as `T1A` are also supported.
+Direct slot-style tool commands such as `T1A` are also supported. An unknown
+tool command or an unexplained backwards file position makes the print's
+accounting inconclusive and stops automatic deductions; check the recorded
+warnings and inventory before recovery. Verify slicer-specific behavior with
+captured traces before relying on an unfamiliar format.
+
+G-code reads request at most 1 MiB per range and validate partial responses. If
+a server ignores Range, the app reads only a bounded prefix; it refuses a read
+that would require more than an 8 MiB prefix. Missing reads are retried without
+advancing coverage. After three permanent finalization failures, including HTTP
+404 or 416, the app closes an inconclusive audit without a final deduction and
+reports the error. Transient failures continue to be retried at the poll interval.
 
 In post-print mode, the app creates one sync record per used CFS slot when the
 print finishes. Each record is keyed by the print identity and slot id so the
@@ -105,6 +118,8 @@ Important statuses:
 
 | Status | Meaning |
 | --- | --- |
+| `pending` | The record awaits delivery. A pending record with an earlier attempt is treated as uncertain after recovery. |
+| `sending` | The app durably recorded that a usage request may be in flight. Its outcome is uncertain after a restart. |
 | `dry_run` | Usage was recorded locally but not sent to Spoolman. |
 | `synced` | Usage was successfully sent to Spoolman. |
 | `skipped_unmapped` | The slot had no Spoolman spool mapping. No request was sent. |
@@ -115,6 +130,10 @@ Important statuses:
 
 `timeout_uncertain` is intentionally not retryable from the UI. Check Spoolman
 inventory manually before deciding what to do.
+
+Run a single app process with one server worker. Delivery and settings locks are
+process-local and do not coordinate multiple workers or separate app instances.
+Do not run a second sync service against the same state or printer.
 
 ## Automatic Print Audits
 
@@ -166,6 +185,21 @@ records. It opens a detailed spool/evidence/event view and offers a
 JSON contains the frozen evidence, reasoning, warnings, and compact sync events;
 configured URLs and raw CFS payloads are excluded.
 
+Completion snapshots remain unchanged. Later checks appear as dated observations;
+changes on another spool that cannot be attributed to this print require manual
+review. A send left in `sending`, an uncertain response, or an attempted pending
+record is never replayed automatically. Check the original spool's inventory
+before taking recovery action. A correction settles the covered spool's records;
+individual retries are blocked when coverage is uncertain or shared.
+
+The state ledger keeps all unresolved records and durable deduplication keys.
+After 500 settled records, older settled details are compacted while their
+identity, result, spool, usage, and correction links remain. The key ledger can
+still grow over time. Back up both state and audit files together. If either is
+unreadable, the app refuses ledger writes; preserve the files and reconcile
+inventory and backups before recovery. Never replace a damaged ledger with an
+empty one without checking outstanding deliveries.
+
 When a completed audit has complete evidence of a missing deduction, its spool
 card can offer **Fix missing ... mm**. The action is manual and per spool: it
 first reads `used_length` from the audit's frozen Spoolman server, then sends
@@ -174,6 +208,14 @@ confirmed. A changed discrepancy requires a new confirmation and makes no
 write. Timeout-uncertain or conflict records, missing evidence, disabled sync,
 and dry-run all block the action. Excess deductions are never reversed by the
 app because their source cannot be proved; correct those manually in Spoolman.
+
+**Sync now** is available only when the server considers the individual record
+eligible. An original dry-run print may be converted manually after enabling
+real sync, provided its frozen mapping exists and a fresh inventory check still
+matches the recorded evidence. A dry-run record from a print that began with
+real writes enabled is not eligible for this conversion. Corrections, uncertain
+requests, shared balances, or intervening inventory activity can block a retry;
+review the spool manually when the app cannot attribute a change.
 
 ## Requirements
 
@@ -264,8 +306,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nick-amorim/spoolman-cfs-syn
 The installer creates a Debian LXC and installs the app as a systemd service.
 For normal updates, open the web UI, go to **Settings**, click **Check for
 updates**, then click **Install update** when a new version is available. The
-app updates its Git checkout, refreshes Python dependencies, and restarts the
-service automatically.
+app requires a clean `main` checkout, stages and verifies a new Python
+environment against the exact fetched commit, then fast-forwards to that commit.
+It defers installation and restart while a print or delivery is active. The
+service continues to use `.venv/bin/uvicorn`; after an update `.venv` points to
+the staged environment under `data/update-envs/`.
+
+The prior environment is retained as `previous-venv` in that staged update
+directory. If activation fails, the updater attempts to restore the previous
+checkout and environment. If recovery reports that the checkout changed, stop
+the service and inspect the checkout and retained environment before making
+manual changes. Back up `data/` and review local Git changes before restoring;
+do not reset a modified checkout blindly.
 
 The installer also adds update helpers inside the container:
 
@@ -274,7 +326,9 @@ update
 ```
 
 `spoolman-cfs-sync-update` is also available as the explicit app-specific
-updater. If the short `update` command is not available in the container shell,
+updater. These installer-provided helpers use a separate update path that resets
+the configured branch and reinstalls dependencies in place; they do not use the
+in-app updater's staging, rollback, or print/delivery deferral checks. If the short `update` command is not available in the container shell,
 use the Settings update flow or run `/usr/local/bin/spoolman-cfs-sync-update`.
 
 From the Proxmox host, update an existing container with:
@@ -433,18 +487,16 @@ Run tests:
 
 ```powershell
 python -m pytest tests
+node tests/test_audit_actions.js
+node --check static/app.js
 ```
+
+The tests use temporary app data and reject unmocked network requests.
 
 Run Python compile checks:
 
 ```powershell
-python -m py_compile main.py models\schemas.py
-```
-
-Known local passing result:
-
-```text
-38 passed
+python -m py_compile main.py models\schemas.py audit_policy.py gcode_utils.py
 ```
 
 GitHub Actions also runs the test suite on pull requests and pushes.
@@ -475,8 +527,11 @@ Open a pull request into your fork's `main`. The repository is configured for:
 | --- | --- |
 | `main.py` | FastAPI app, Moonraker polling, CFS tracking, Spoolman sync logic. |
 | `models/schemas.py` | Pydantic request/state models. |
+| `audit_policy.py` | Pure audit-verdict and retry-eligibility decisions. |
+| `gcode_utils.py` | G-code command and range-validation helpers. |
 | `static/index.html` | Main UI shell. |
 | `static/app.js` | Browser UI behavior. |
+| `static/audit-actions.js` | Audit action outcome messages. |
 | `static/style.css` | UI styling. |
 | `scripts/proxmox/` | Proxmox LXC installer and update helper scripts. |
 | `data/config.json` | Local runtime config, ignored by Git. |
@@ -484,6 +539,11 @@ Open a pull request into your fork's `main`. The repository is configured for:
 | `data/print_audits.json` | Atomic print-audit history, ignored by Git. |
 | `tests/test_spoolman_sync.py` | Regression tests for sync and parser behavior. |
 | `tests/test_print_audits.py` | Regression tests for audit lifecycle, verdicts, retention, and export. |
+| `tests/test_review_regressions.py` | Delivery, recovery, and audit-integrity regression tests. |
+| `tests/test_gcode_boundaries.py` | Range, parser, and worker-drain tests. |
+| `tests/test_update_retention.py` | Update recovery and ledger-compaction tests. |
+| `tests/test_audit_actions.js` | Browser action and message tests run with Node. |
+| `tests/conftest.py` | Temporary app data and unexpected-network isolation. |
 | `.github/workflows/tests.yml` | CI workflow. |
 
 ## Current Limitations
