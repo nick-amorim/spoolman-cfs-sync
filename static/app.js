@@ -486,6 +486,7 @@ function openSettingsModal() {
   $("settingsSpoolmanUrl").value        = scfg.url || "";
   $("settingsSpoolmanEnabled").checked  = scfg.enabled === true;
   $("settingsSpoolmanDryRun").checked   = scfg.dry_run !== false;
+  $("settingsSpoolmanAutoFix").checked  = scfg.auto_fix === true;
   $("settingsSpoolmanMode").value       = scfg.sync_mode === "live" ? "live" : "post_print";
   $("settingsSpoolmanLiveDelta").value  = scfg.live_min_delta_mm || 100;
 
@@ -589,6 +590,7 @@ function initSettings() {
       const spoolmanPayload = {
         url:               $("settingsSpoolmanUrl").value || "",
         enabled:           Boolean($("settingsSpoolmanEnabled").checked),
+        auto_fix:          Boolean($("settingsSpoolmanAutoFix").checked),
         sync_mode:         $("settingsSpoolmanMode").value,
         live_min_delta_mm: Number($("settingsSpoolmanLiveDelta").value || 100),
       };
@@ -836,7 +838,7 @@ function renderAuditTimeline(audit, retryEligibility) {
     const row = el("div", { class: "audit-event" }, [
       el("time", { text: fmtDateTime(event.at) }),
       el("div", { class: "audit-event-main" }, [
-        el("strong", { text: `${event.phase || "sync"} · ${event.slot || "?"} → ${event.spool_id ? "#" + event.spool_id : "unmapped"} · ${auditMetric(event.used_mm)}` }),
+        el("strong", { text: `${event.origin === "automatic" ? "automatic " : ""}${event.phase || "sync"} · ${event.slot || "?"} → ${event.spool_id ? "#" + event.spool_id : "unmapped"} · ${auditMetric(event.used_mm)}` }),
         event.error ? el("span", { text: event.error }) : el("span", { text: `attempt ${event.attempts || 0}` }),
       ]),
       el("span", { class: "status-chip", attrs: { "data-status": kind.key }, text: kind.label }),
@@ -883,6 +885,12 @@ async function openAuditModal(auditId) {
     if (notice) {
       body.appendChild(el("div", { class: "audit-inline-warning", text: notice }));
       auditModalNotices.delete(audit.audit_id);
+    }
+    if (audit.automatic_repair) {
+      const repair = audit.automatic_repair;
+      body.appendChild(el("h4", { class: "audit-section-title", text: "Automatic repair" }));
+      body.appendChild(el("p", { text: repair.status === "running" ? "Evaluation began but has not completed. Check inventory before further action." : "Automatic repair evaluation completed." }));
+      body.appendChild(el("ul", { class: "audit-warnings" }, (repair.decisions || []).map((decision) => el("li", { text: `${decision.spool_id ? "Spool #" + decision.spool_id + ": " : ""}${decision.status || "unknown"}${decision.amount_mm != null ? " (" + auditFixLengthMm(decision.amount_mm) + ")" : ""} — ${decision.reason || ""}` }))));
     }
     body.appendChild(el("h4", { class: "audit-section-title", text: "Spool evidence" }));
     body.appendChild(renderAuditSpools(audit, remediation));
