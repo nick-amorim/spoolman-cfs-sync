@@ -140,6 +140,7 @@ def _default_spoolman_config() -> dict:
     return {
         "enabled": False,
         "dry_run": True,
+        "auto_fix": False,
         "url": "",
         "sync_mode": "post_print",
         "live_min_delta_mm": 100.0,
@@ -182,6 +183,7 @@ def _normalize_spoolman_config(cfg: dict) -> dict:
                     mappings[sid_s] = None
         out["slot_mappings"] = mappings
 
+    out["auto_fix"] = out.get("auto_fix") is True
     out["enabled"] = bool(out.get("enabled", False))
     out["dry_run"] = bool(out.get("dry_run", True))
     out["url"] = str(out.get("url") or "").strip().rstrip("/")
@@ -208,6 +210,7 @@ def _spoolman_public_config() -> dict:
     return {
         "enabled": cfg["enabled"],
         "dry_run": cfg["dry_run"],
+        "auto_fix": cfg["auto_fix"],
         "url": cfg["url"],
         "sync_mode": cfg["sync_mode"],
         "live_min_delta_mm": cfg["live_min_delta_mm"],
@@ -1177,6 +1180,7 @@ def _audit_sync_config(cfg: dict) -> dict:
         "url": str(cfg.get("url") or "").strip().rstrip("/"),
         "enabled": bool(cfg.get("enabled", False)),
         "dry_run": bool(cfg.get("dry_run", True)),
+        "auto_fix": cfg.get("auto_fix") is True,
         "sync_mode": "live" if str(cfg.get("sync_mode") or "") == "live" else "post_print",
         "live_min_delta_mm": float(cfg.get("live_min_delta_mm", 100.0) or 100.0),
         "timeout_sec": float(cfg.get("timeout_sec", 5.0) or 5.0),
@@ -1225,6 +1229,8 @@ def _audit_snapshot_spool(spool_id: int, cfg: dict) -> dict:
         spool = _spoolman_get_spool(int(spool_id), cfg)
         if not isinstance(spool, dict):
             raise ValueError("Spoolman returned a non-object spool response")
+        if _audit_first_number(spool, "id") != int(spool_id):
+            raise ValueError("Spoolman returned an unexpected spool identity")
         return {
             "spool_id": int(spool_id),
             "captured_at": captured_at,
@@ -1439,6 +1445,7 @@ def _audit_record_event(key: str, record: dict) -> None:
             "record_key": key,
             "at": float(record.get("updated_at") or _now()),
             "phase": str(record.get("sync_phase") or "post_print"),
+            "origin": str(record.get("origin") or "manual"),
             "slot": str(record.get("slot") or ""),
             "spool_id": record.get("spool_id"),
             "used_mm": float(record.get("used_mm") or 0.0),
@@ -2060,6 +2067,30 @@ def _spoolman_sync_record(state: AppState, key: str, record: dict, cfg: dict) ->
         _save_spoolman_record(state, key, record)
         return record
 
+    if record.get("origin") == "automatic":
+        try:
+            validation_used = _audit_first_number(validation_response, "used_length", "used_length_mm") if isinstance(validation_response, dict) else None
+            validation_id = _audit_first_number(validation_response, "id") if isinstance(validation_response, dict) else None
+            validation_filament = _audit_spool_identity(validation_response).get("filament_id") if isinstance(validation_response, dict) else None
+            expected_used = _audit_number(record.get("audit_checked_used_length_mm"))
+            expected_filament = record.get("auto_filament_id")
+            if validation_id != int(spool_id) or validation_used is None or validation_used < 0 or expected_used is None or expected_used < 0 or abs(validation_used - expected_used) > 0.0005 or not expected_filament or validation_filament != expected_filament:
+                raise ValueError("Spool identity or inventory changed during validation.")
+            safe, reason = _auto_native_spoolman_safe(load_config())
+            if not safe:
+                raise ValueError(reason)
+            fresh = _spoolman_get_spool(int(spool_id), cfg)
+            identity = _audit_first_number(fresh, "id") if isinstance(fresh, dict) else None
+            used = _audit_first_number(fresh, "used_length", "used_length_mm") if isinstance(fresh, dict) else None
+            filament = _audit_spool_identity(fresh).get("filament_id") if isinstance(fresh, dict) else None
+            if identity != int(spool_id) or filament != expected_filament or used is None or used < 0 or abs(used - expected_used) > 0.0005:
+                raise ValueError("Spool identity or inventory changed before automatic correction.")
+        except Exception as e:
+            record["status"] = "failed"
+            record["error"] = str(e)
+            _save_spoolman_record(state, key, record)
+            return record
+
     with CONTROL_LOCK:
         current_cfg = _normalize_spoolman_config(load_config())
         if not current_cfg.get("enabled") or current_cfg.get("dry_run", True):
@@ -2068,6 +2099,13 @@ def _spoolman_sync_record(state: AppState, key: str, record: dict, cfg: dict) ->
             record["error"] = "Sync controls changed before dispatch."
             _save_spoolman_record(state, key, record)
             return record
+        if record.get("origin") == "automatic":
+            original_mappings = record.get("auto_expected_mappings") or {}
+            if current_cfg.get("auto_fix") is not True or current_cfg.get("url") != cfg.get("url") or any((current_cfg.get("slot_mappings") or {}).get(slot) != value for slot, value in original_mappings.items()):
+                record["status"] = "failed"
+                record["error"] = "Automatic correction controls or destination changed before dispatch."
+                _save_spoolman_record(state, key, record)
+                return record
         record["status"] = "sending"
         _save_spoolman_record(state, key, record)
         try:
@@ -2253,6 +2291,7 @@ def _plan_spoolman_live_sync_for_current_job(state: AppState) -> None:
         save_state(state)
 
 
+@_serialized(DELIVERY_LOCK)
 def _plan_spoolman_sync_for_finished_job(
     state: AppState,
     job_name: str,
@@ -2263,6 +2302,9 @@ def _plan_spoolman_sync_for_finished_job(
     printer_total_mm: Optional[float] = None,
 ) -> None:
     cfg = _normalize_spoolman_config(load_config())
+    store = load_audits()
+    if any(isinstance(item, dict) and _audit_matches(item, job_name, start_ts, str(job_id or "")) for item in store.get("completed", [])):
+        return
     if state.job_track_evidence_error:
         _audit_finalize(state, cfg, job_name, start_ts, end_ts, "interrupted", str(job_id or ""), printer_total_mm)
         return
@@ -2338,7 +2380,9 @@ def _plan_spoolman_sync_for_finished_job(
         key = _spoolman_record_key_phase(job_key, sid_s, "final") if live_mode else _spoolman_record_key(job_key, sid_s)
         _spoolman_sync_record(state, key, record, cfg)
 
-    _audit_finalize(state, cfg, job_name, start_ts, end_ts, result, str(job_id or ""), printer_total_mm)
+    completed = _audit_finalize(state, cfg, job_name, start_ts, end_ts, result, str(job_id or ""), printer_total_mm)
+    if isinstance(completed, dict) and completed.get("verdict") == "needs_attention" and (completed.get("config") or {}).get("auto_fix") is True:
+        _auto_fix_after_print(state, completed)
 
 
 @_serialized(CONTROL_LOCK)
@@ -2350,7 +2394,7 @@ def _update_spoolman_config(update: dict) -> dict:
     raw = cfg.get("spoolman") if isinstance(cfg.get("spoolman"), dict) else {}
     raw = dict(raw)
     raw.update(spool_cfg)
-    for key in ("enabled", "dry_run", "url", "timeout_sec", "sync_mode", "live_min_delta_mm"):
+    for key in ("enabled", "dry_run", "auto_fix", "url", "timeout_sec", "sync_mode", "live_min_delta_mm"):
         if key in update and update[key] is not None:
             raw[key] = update[key]
     cfg["spoolman"] = _normalize_spoolman_config({"spoolman": raw})
@@ -4010,9 +4054,184 @@ def api_ui_spoolman_retry(req: UiSpoolmanRetryRequest) -> ApiResponse:
     return ApiResponse(result=result)
 
 
+def _auto_native_spoolman_safe(config: dict) -> tuple[bool, str]:
+    """Require a current, authoritative native-integration check for auto repair."""
+    base = str((config or {}).get("moonraker_url") or "").strip().rstrip("/")
+    if not base:
+        return False, "Moonraker URL is unavailable for the native integration check."
+    try:
+        info = _http_get_json(base + "/server/info", timeout=2.5)
+        result = info.get("result") if isinstance(info, dict) else None
+        components = result.get("components") if isinstance(result, dict) else None
+        if not isinstance(components, list):
+            return False, "Moonraker native integration status is unavailable."
+        failed_components = result.get("failed_components") or []
+        if isinstance(failed_components, list) and any(str(component).lower() == "spoolman" for component in failed_components):
+            return False, "Moonraker native Spoolman component failed to load."
+        if not any(str(component).lower() == "spoolman" for component in components):
+            return True, ""
+        status = _http_get_json(base + "/server/spoolman/status", timeout=2.5)
+        result = status.get("result") if isinstance(status, dict) else None
+        if not isinstance(result, dict) or "spool_id" not in result:
+            return False, "Moonraker native Spoolman status is unavailable."
+        if result["spool_id"] not in (None, "", 0, "0"):
+            return False, "Moonraker native Spoolman has an active spool."
+        return True, ""
+    except Exception:
+        return False, "Moonraker native integration status could not be verified."
+
+
+def _auto_fix_candidate(state: AppState, audit: dict, spool_id: int) -> tuple[Optional[float], str]:
+    frozen = audit.get("config") or {}
+    if frozen.get("auto_fix") is not True or frozen.get("enabled") is not True or frozen.get("dry_run") is not False:
+        return None, "Automatic repair was not authorized for real writes at print start."
+    if str(audit.get("result") or "").lower() not in ("complete", "completed") or audit.get("completion_verdict") != "needs_attention" or audit.get("late_tracking"):
+        return None, "The completed print does not have reliable discrepancy evidence."
+    if not state.job_track_finalizing or state.job_track_evidence_error or state.job_track_range_error or state.job_track_file_size <= 0 or state.job_track_last_file_position != state.job_track_file_size:
+        return None, "The complete executed G-code byte coverage is unavailable."
+    if (state.spoolman_status or {}).get("moonraker_native_warning"):
+        return None, "Moonraker native Spoolman tracking may be active."
+    expected = audit.get("expected") or {}
+    slots = expected.get("slots") or {}
+    mappings = frozen.get("slot_mappings") or {}
+    for slot, amount in slots.items():
+        parsed = _audit_number(amount)
+        if parsed is None or parsed < 0 or (parsed > 0 and not mappings.get(slot)):
+            return None, "A used slot has invalid usage or no original mapping."
+    spool_expected = _audit_number((expected.get("spools") or {}).get(str(spool_id)))
+    metric = ((audit.get("completion_observed") or audit.get("observed") or {}).get("spools") or {}).get(str(spool_id), {})
+    observed = _audit_number(metric.get("observed_mm"))
+    if spool_expected is None or spool_expected <= 0 or observed is None or observed < 0:
+        return None, "Spool usage or inventory evidence is invalid."
+    snapshots = audit.get("snapshots") or {}
+    first = (snapshots.get("before") or {}).get(str(spool_id), {})
+    last = (snapshots.get("after") or {}).get(str(spool_id), {})
+    first_filament = (first.get("filament") or {}).get("filament_id")
+    last_filament = (last.get("filament") or {}).get("filament_id")
+    first_used = _audit_number(first.get("used_length_mm"))
+    last_used = _audit_number(last.get("used_length_mm"))
+    if first_used is None or last_used is None or first_used < 0 or last_used < 0:
+        return None, "The recorded inventory length is unavailable or invalid."
+    if not first.get("available") or not last.get("available") or first.get("spool_id") != spool_id or last.get("spool_id") != spool_id or not first_filament or first_filament != last_filament:
+        return None, "The original spool identity cannot be verified."
+    records = _audit_spool_records(audit, state, spool_id)
+    failed = 0.0
+    synced = 0.0
+    for record in records:
+        phase = record.get("sync_phase") or record.get("phase")
+        status = record.get("status")
+        amount = _audit_number(record.get("used_mm"))
+        if amount is None or amount <= 0 or phase == "audit_fix":
+            return None, "The spool has ambiguous or prior correction records."
+        if status == "failed" and phase in ("post_print", "final"):
+            failed += amount
+        elif status == "synced" and phase in ("post_print", "final", "live"):
+            synced += amount
+        else:
+            return None, "The spool has an uncertain, incomplete, or unsupported delivery record."
+    missing = spool_expected - observed
+    if missing <= AUDIT_TOLERANCE_MM:
+        return None, "There is no proven positive shortfall for this spool."
+    if abs((failed + synced) - spool_expected) > 0.001 or abs(synced - observed) > 0.001 or abs(failed - missing) > 0.001:
+        return None, "Clean failures do not exactly explain the recorded shortfall."
+    return float(round(missing, 3)), ""
+
+
+def _auto_fix_note(audit_id: str, *, status: str, reason: str, spool_id: Optional[int] = None, amount_mm: Optional[float] = None, complete: bool = False) -> None:
+    with AUDIT_LOCK:
+        store = load_audits()
+        audit = next((item for item in store.get("completed", []) if isinstance(item, dict) and item.get("audit_id") == audit_id), None)
+        if not audit:
+            raise RuntimeError("Automatic correction audit disappeared")
+        repair = audit.setdefault("automatic_repair", {"started_at": _now(), "status": "running", "decisions": []})
+        if status != "finished":
+            repair["decisions"].append({"at": _now(), "spool_id": spool_id, "amount_mm": amount_mm, "status": status, "reason": reason})
+        if complete:
+            repair["status"] = "completed"
+            repair["completed_at"] = _now()
+        save_audits(store)
+
+
+def _mark_automatic_unverified(audit_id: str) -> None:
+    with AUDIT_LOCK:
+        store = load_audits()
+        audit = next((item for item in store.get("completed", []) if isinstance(item, dict) and item.get("audit_id") == audit_id), None)
+        if not audit:
+            raise RuntimeError("Automatic correction audit disappeared")
+        reason = "The automatic correction was sent but the resulting inventory could not be verified."
+        audit["verdict"] = "inconclusive"
+        audit["reasoning"] = reason
+        audit.setdefault("warnings", []).append(reason)
+        if audit.get("reconciliation_observations"):
+            audit["reconciliation_observations"][-1].update(verdict="inconclusive", reasoning=reason)
+        save_audits(store)
+
+
+@_serialized(DELIVERY_LOCK)
+def _auto_fix_after_print(state: AppState, completed: dict) -> None:
+    audit_id = str(completed.get("audit_id") or "")
+    with AUDIT_LOCK:
+        store = load_audits()
+        audit = next((item for item in store.get("completed", []) if isinstance(item, dict) and item.get("audit_id") == audit_id), None)
+        if not audit or "automatic_repair" in audit:
+            return
+        audit["automatic_repair"] = {"started_at": _now(), "status": "running", "decisions": []}
+        save_audits(store)
+    current = _normalize_spoolman_config(load_config())
+    if current.get("auto_fix") is not True or not current.get("enabled") or current.get("dry_run"):
+        _auto_fix_note(audit_id, status="skipped", reason="Automatic repair or real writes are disabled.", complete=True)
+        return
+    frozen = audit.get("config") or {}
+    relevant_slots = [slot for slot, amount in (audit.get("expected", {}).get("slots") or {}).items() if (_audit_number(amount) or 0) > 0]
+    if current.get("url") != frozen.get("url") or any((current.get("slot_mappings") or {}).get(slot) != (frozen.get("slot_mappings") or {}).get(slot) for slot in relevant_slots):
+        _auto_fix_note(audit_id, status="skipped", reason="Spoolman server or a used slot mapping changed during the print.", complete=True)
+        return
+    safe, reason = _auto_native_spoolman_safe(load_config())
+    if not safe:
+        _auto_fix_note(audit_id, status="skipped", reason=reason, complete=True)
+        return
+    spool_keys = sorted((audit.get("expected", {}).get("spools") or {}).keys())
+    if not spool_keys:
+        _auto_fix_note(audit_id, status="skipped", reason="No mapped spool has complete correction evidence.", complete=True)
+        return
+    for key in spool_keys:
+        try:
+            spool_id = int(key)
+            amount, reason = _auto_fix_candidate(state, audit, spool_id)
+            if amount is None:
+                _auto_fix_note(audit_id, spool_id=spool_id, status="skipped", reason=reason)
+                continue
+            result = _correct_audit_spool(UiSpoolmanAuditFixRequest(audit_id=audit_id, spool_id=spool_id, expected_missing_mm=amount), origin="automatic").result
+            outcome = result.get("correction", {}).get("status") or "unknown"
+            refreshed = result.get("audit") or {}
+            observations = refreshed.get("reconciliation_observations") or []
+            last = observations[-1] if observations else {}
+            metric = ((last.get("observed") or {}).get("spools") or {}).get(key, {})
+            difference = _audit_number(metric.get("difference_mm"))
+            observed_spool = (last.get("snapshots") or {}).get(key, {})
+            expected_filament = (((audit.get("snapshots") or {}).get("before") or {}).get(key, {}).get("filament") or {}).get("filament_id")
+            observed_filament = (observed_spool.get("filament") or {}).get("filament_id")
+            observed_used = _audit_number(observed_spool.get("used_length_mm"))
+            verified = outcome == "synced" and difference is not None and abs(difference) <= 0.001 and not last.get("unattributed_spools") and observed_spool.get("available") and observed_spool.get("spool_id") == spool_id and bool(expected_filament) and observed_filament == expected_filament and observed_used is not None and observed_used >= 0
+            if outcome in ("synced", "sending", "timeout_uncertain") and not verified:
+                _mark_automatic_unverified(audit_id)
+            _auto_fix_note(audit_id, spool_id=spool_id, amount_mm=amount, status="verified" if verified else outcome, reason="Automatic repair verified against Spoolman." if verified else "Automatic repair was not verified; inspect the correction record and inventory.")
+            if outcome in ("sending", "timeout_uncertain"):
+                break
+            audit = _find_audit(audit_id) or audit
+        except Exception as e:
+            LOGGER.exception("Automatic audit repair failed for audit %s spool %s", audit_id, key)
+            _auto_fix_note(audit_id, spool_id=int(key) if str(key).isdigit() else None, status="failed", reason=str(e))
+    _auto_fix_note(audit_id, status="finished", reason="Automatic repair evaluation finished.", complete=True)
+
+
 @app.post("/api/ui/spoolman/audit-fix", response_model=ApiResponse)
 def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
-    """Apply one user-confirmed audit shortfall after a fresh Spoolman read.
+    return _correct_audit_spool(req, origin="manual")
+
+
+def _correct_audit_spool(req: UiSpoolmanAuditFixRequest, *, origin: str) -> ApiResponse:
+    """Apply one audit shortfall after a fresh Spoolman read.
 
     This intentionally never reverses an excess deduction.  An audit cannot
     prove whether excess use_length came from this app or another inventory
@@ -4138,6 +4357,9 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
         )
         record.update({
             "sync_phase": "audit_fix",
+            "origin": origin,
+            "auto_filament_id": ((before_snapshot.get("filament") or {}).get("filament_id") if origin == "automatic" else None),
+            "auto_expected_mappings": ({slot: (frozen.get("slot_mappings") or {}).get(slot) for slot in source_slots} if origin == "automatic" else {}),
             "audit_id": audit_id,
             "source_slots": source_slots,
             "audit_expected_mm": float(round(expected_mm, 3)),
@@ -4152,12 +4374,13 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
                 if isinstance(prior, dict) and prior.get("audit_id") == audit_id and prior.get("spool_id") == spool_id and prior.get("sync_phase") != "audit_fix" and prior.get("status") != "synced":
                     prior["settled_by"] = key
             save_state(state)
-        _audit_refresh_after_retry(
-            audit_id,
-            write_cfg,
-            acted_spool_id=spool_id,
-            refresh_note="Final inventory evidence was refreshed after a user-confirmed audit correction.",
-        )
+        if origin != "automatic" or corrected.get("status") in ("synced", "sending", "timeout_uncertain"):
+            _audit_refresh_after_retry(
+                audit_id,
+                write_cfg,
+                acted_spool_id=spool_id,
+                refresh_note=f"Final inventory evidence was refreshed after {origin} audit correction.",
+            )
         refreshed = _find_audit(audit_id) or audit
         return ApiResponse(result={
             "audit": refreshed,

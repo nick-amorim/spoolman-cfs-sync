@@ -35,3 +35,11 @@ vm.runInContext(fs.readFileSync('static/app.js', 'utf8'), sandbox);
   assert.equal(button.disabled, false);
   assert.match(vm.runInContext('auditModalNotices.get("a")', sandbox), /network unavailable/i);
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+const appSource = fs.readFileSync('static/app.js', 'utf8');
+const htmlSource = fs.readFileSync('static/index.html', 'utf8');
+assert.match(htmlSource, /id="settingsSpoolmanAutoFix"/);
+assert.match(appSource, /settingsSpoolmanAutoFix.*scfg\.auto_fix === true/);
+assert.match(appSource, /auto_fix:.*settingsSpoolmanAutoFix/);
+assert.match(appSource, /Automatic repair/);
+assert.match(appSource, /event\.origin === "automatic"/);

@@ -217,6 +217,18 @@ real writes enabled is not eligible for this conversion. Corrections, uncertain
 requests, shared balances, or intervening inventory activity can block a retry;
 review the spool manually when the app cannot attribute a change.
 
+The **Automatically repair proven post-print shortfalls** setting is opt-in
+and off by default. It must be enabled both when a print starts and immediately
+before the correction; real sync must remain enabled with dry-run off. After a
+completed print, the app attempts at most one automatic correction per spool
+only when complete G-code coverage, frozen mappings, matching spool identity,
+current inventory, and clean failed final or post-print deductions prove the
+exact missing amount. It checks Moonraker's native Spoolman status and skips
+when that status is active or cannot be established. It never guesses from an
+inventory discrepancy or reverses excess use. Automatic decisions and their
+reasons appear in the audit. An uncertain or interrupted attempt requires
+manual inventory review and is never automatically replayed.
+
 ## Requirements
 
 - Python 3.11 or 3.12
@@ -542,6 +554,7 @@ Open a pull request into your fork's `main`. The repository is configured for:
 | `tests/test_review_regressions.py` | Delivery, recovery, and audit-integrity regression tests. |
 | `tests/test_gcode_boundaries.py` | Range, parser, and worker-drain tests. |
 | `tests/test_update_retention.py` | Update recovery and ledger-compaction tests. |
+| `tests/test_auto_fix.py` | Opt-in automatic correction and safety-gate tests. |
 | `tests/test_audit_actions.js` | Browser action and message tests run with Node. |
 | `tests/conftest.py` | Temporary app data and unexpected-network isolation. |
 | `.github/workflows/tests.yml` | CI workflow. |

@@ -4,7 +4,7 @@ import math
 from typing import Dict, Literal, Optional, Any
 import time
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, StrictBool, field_validator
 
 SlotId = Literal[
     "2A", "2B", "2C", "2D",
@@ -266,6 +266,7 @@ class UiSlotResetRequest(BaseModel):
 class UiSpoolmanConfigRequest(BaseModel):
     enabled: Optional[bool] = None
     dry_run: Optional[bool] = None
+    auto_fix: Optional[StrictBool] = None
     url: Optional[str] = None
     sync_mode: Optional[str] = None
     live_min_delta_mm: Optional[float] = None
