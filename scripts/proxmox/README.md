@@ -105,7 +105,12 @@ The updater:
 3. updates Python dependencies
 4. restarts the systemd service
 
-Runtime files under `data/` are preserved.
+Runtime files under `data/` are preserved. This helper is separate from the
+in-app Settings updater: it resets the configured branch and installs into the
+active environment in place, without the app's staging, rollback, or
+print/delivery deferral checks. Stop active prints and verify the checkout before
+using it. The in-app updater keeps the service's `.venv/bin/uvicorn` path and
+retains the previous environment under `data/update-envs/` for recovery.
 
 ## Installer Output
 

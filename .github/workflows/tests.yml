@@ -24,8 +24,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JavaScript
+        run: |
+          node --check static/app.js
+          node --check static/audit-actions.js
+          node tests/test_audit_actions.js
+
       - name: Compile Python files
-        run: python -m py_compile main.py models/schemas.py
+        run: python -m py_compile main.py models/schemas.py audit_policy.py gcode_utils.py
 
       - name: Run tests
         run: python -m pytest tests

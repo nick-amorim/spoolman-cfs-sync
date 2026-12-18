@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -10,6 +11,14 @@ import socket
 import subprocess
 import sys
 import threading
+import logging
+from contextlib import asynccontextmanager
+from gcode_utils import command_token, tool_slot, validate_content_range
+from audit_policy import verdict as audit_verdict, retry_eligibility
+import tempfile
+import shutil
+from functools import wraps
+import copy
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -85,7 +94,18 @@ APP_UPDATE_LOCK = threading.Lock()
 AUDIT_LOCK = threading.RLock()
 # Serializes the read-check-write sequence for manual audit corrections without
 # holding the audit persistence lock during Spoolman network calls.
-AUDIT_FIX_LOCK = threading.Lock()
+DELIVERY_LOCK = threading.RLock()
+CONTROL_LOCK = threading.RLock()
+AUDIT_FIX_LOCK = DELIVERY_LOCK
+
+def _serialized(lock):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return wrapped
+    return decorate
 
 AUDIT_RETENTION = 100
 AUDIT_EVENT_RETENTION = 1000
@@ -107,6 +127,7 @@ SPOOLMAN_SYNC_STATUSES = {
     "skipped_invalid_spool",
     "failed",
     "timeout_uncertain",
+    "sending",
     "conflict",
 }
 
@@ -238,7 +259,7 @@ def _stable_print_key(job_name: str, start_ts: float, end_ts: float, job_id: Opt
         end_i = int(float(end_ts or 0))
     except Exception:
         end_i = 0
-    return f"local:{safe_name}:{start_i}:{end_i}"
+    return f"local:{safe_name}:{start_i}:0"
 
 
 def _moonraker_current_job_id(print_stats: dict, virtual_sdcard: dict) -> str:
@@ -274,9 +295,17 @@ def _parse_iso_ts(val: str) -> Optional[float]:
 
 def _write_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    tmp.replace(path)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp:
+            tmp_name = tmp.name
+            json.dump(data, tmp, indent=2, ensure_ascii=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def _ensure_data_files() -> None:
@@ -514,16 +543,19 @@ def _migrate_state_dict(data: dict) -> dict:
     return data
 
 
+STATE_LOCK = threading.RLock()
+
+
 def load_state() -> AppState:
     _ensure_data_files()
     try:
         data = json.loads(STATE_PATH.read_text())
         data = _migrate_state_dict(data)
-        return _model_validate(AppState, data)
+        state = _model_validate(AppState, data)
+        state._loaded_snapshot = _model_dump(state)
+        return state
     except Exception as e:
-        # Corrupt/partial state files should never prevent the app from starting.
-        print(f"[STATE] load failed: {e}")
-        return default_state()
+        raise RuntimeError(f"State ledger is unreadable; preserve and reconcile {STATE_PATH}: {e}") from e
 
 
 def _job_key(job_id: str, ts_end: Optional[float], job: str) -> str:
@@ -536,9 +568,53 @@ def _job_key(job_id: str, ts_end: Optional[float], job: str) -> str:
     return f"{j}:{te:.0f}"
 
 
+SETTLED_DETAIL_LIMIT = 500
+_SETTLED_KEEP = {"status", "used_mm", "used_g", "spool_id", "job_key", "sync_phase", "audit_id", "attempts", "created_at", "updated_at", "synced_at", "total_mm_after", "settled_by", "slot"}
+
+
+def _compact_settled_records(records: dict) -> dict:
+    """Keep every deduplication key and unresolved record, bounding old settled details."""
+    settled = [(key, rec) for key, rec in records.items() if isinstance(rec, dict)
+               and not rec.get("details_archived") and (rec.get("status") == "synced" or rec.get("settled_by"))]
+    if len(settled) <= SETTLED_DETAIL_LIMIT:
+        return records
+    newest = {key for key, _ in heapq.nlargest(SETTLED_DETAIL_LIMIT, settled, key=lambda item: float(item[1].get("updated_at") or item[1].get("created_at") or 0))}
+    result = dict(records)
+    for key, rec in settled:
+        if key not in newest:
+            result[key] = {field: value for field, value in rec.items() if field in _SETTLED_KEEP}
+            result[key]["details_archived"] = True
+    return result
+
+
 def save_state(state: AppState) -> None:
-    state.updated_at = _now()
-    _write_json_atomic(STATE_PATH, _model_dump(state))
+    with STATE_LOCK:
+        state.updated_at = _now()
+        current = _model_dump(state)
+        baseline = state._loaded_snapshot
+        if baseline is not None and STATE_PATH.exists():
+            latest = _model_dump(load_state())
+            for field, value in current.items():
+                if field == "spoolman_sync_records":
+                    prior = baseline.get(field) or {}
+                    merged = dict(latest.get(field) or {})
+                    for key in prior.keys() | value.keys():
+                        if prior.get(key) != value.get(key) or (key in prior) != (key in value):
+                            if key in value:
+                                merged[key] = value[key]
+                            else:
+                                merged.pop(key, None)
+                    latest[field] = merged
+                elif value != baseline.get(field):
+                    latest[field] = value
+            current = latest
+            state.spoolman_sync_records = dict(current.get("spoolman_sync_records") or {})
+        if baseline is None and STATE_PATH.exists():
+            load_state()
+        current["spoolman_sync_records"] = _compact_settled_records(current.get("spoolman_sync_records") or {})
+        state.spoolman_sync_records = dict(current["spoolman_sync_records"])
+        _write_json_atomic(STATE_PATH, current)
+        state._loaded_snapshot = copy.deepcopy(_model_dump(state))
 
 
 # --- Printer adapter (Dummy) ---
@@ -713,6 +789,11 @@ def _moonraker_file_url(base: str, gcode_path: str) -> str:
     return f"{base}/server/files/gcodes/{safe_path}"
 
 
+MAX_GCODE_RANGE = 1024 * 1024
+MAX_GCODE_FULL_RESPONSE_PREFIX = 8 * 1024 * 1024
+LOGGER = logging.getLogger(__name__)
+
+
 def _http_get_text_range(url: str, start: int, end: int, timeout: float = 10.0) -> str:
     start_i = max(0, int(start or 0))
     end_i = max(start_i, int(end or 0))
@@ -720,25 +801,30 @@ def _http_get_text_range(url: str, start: int, end: int, timeout: float = 10.0) 
         "User-Agent": "filament-manager/1.0",
         "Range": f"bytes={start_i}-{end_i}",
     }
+    if end_i - start_i + 1 > MAX_GCODE_RANGE:
+        raise ValueError("G-code range exceeds the download limit")
     req = UrlRequest(url, headers=headers)
     with urlopen(req, timeout=timeout) as r:
-        data = r.read()
         status = int(getattr(r, "status", 200) or 200)
-    if status == 200 and start_i > 0:
-        data = data[start_i : end_i + 1]
-    return data.decode("utf-8", errors="ignore")
+        length = end_i - start_i + 1
+        if status == 200:
+            if end_i + 1 > MAX_GCODE_FULL_RESPONSE_PREFIX:
+                raise ValueError("Server ignored Range for a file beyond the safe prefix limit")
+            data = r.read(end_i + 1)[start_i:end_i + 1]
+        elif status == 206:
+            headers = getattr(r, "headers", {})
+            if not validate_content_range(headers.get("Content-Range", ""), start_i, end_i):
+                raise ValueError("Invalid G-code Content-Range")
+            data = r.read(length + 1)
+        else:
+            raise ValueError(f"Unexpected G-code HTTP status {status}")
+    if len(data) != length:
+        raise ValueError("Incomplete or oversized G-code range response")
+    return data.decode("utf-8", errors="replace")
 
 
 def _gcode_tool_to_slot(command: str) -> Optional[str]:
-    cmd = str(command or "").strip().upper()
-    direct = _GCODE_TOOL_DIRECT_RE.match(cmd)
-    if direct:
-        return f"{direct.group(1)}{direct.group(2)}"
-    indexed = _GCODE_TOOL_INDEX_RE.match(cmd)
-    if indexed:
-        idx = int(indexed.group(1))
-        return f"1{'ABCD'[idx]}"
-    return None
+    return tool_slot(command_token(str(command or "").strip()))
 
 
 def _parse_gcode_usage_chunk(
@@ -751,6 +837,9 @@ def _parse_gcode_usage_chunk(
     chunk = f"{state.job_track_parser_tail or ''}{text or ''}"
     if not chunk:
         return 0
+    if len(chunk) > 2 * MAX_GCODE_RANGE and "\n" not in chunk and "\r" not in chunk:
+        state.job_track_evidence_error = "G-code line exceeds the parser limit"
+        raise ValueError(state.job_track_evidence_error)
 
     lines = chunk.splitlines(keepends=True)
     if lines and not (chunk.endswith("\n") or chunk.endswith("\r")) and not final:
@@ -763,7 +852,9 @@ def _parse_gcode_usage_chunk(
     if mode not in ("relative", "absolute"):
         mode = "relative"
     last_e = float(state.job_track_last_e or 0.0)
+    retractions = dict(state.job_track_retractions or {})
     added_total = 0
+    chunk_mm = {}
 
     for raw_line in lines:
         line = raw_line.split(";", 1)[0].strip()
@@ -771,18 +862,23 @@ def _parse_gcode_usage_chunk(
             continue
         upper = line.upper()
 
-        slot = _gcode_tool_to_slot(upper)
+        token = command_token(upper)
+        slot = tool_slot(token)
         if slot:
             current_slot = slot
             continue
+        if token.startswith("T") or (not token and upper.startswith("T")):
+            current_slot = "?"
+            state.job_track_evidence_error = f"Unsupported tool command: {token or upper.split()[0]}"
+            continue
 
-        if upper.startswith("M83"):
+        if token == "M83":
             mode = "relative"
             continue
-        if upper.startswith("M82"):
+        if token == "M82":
             mode = "absolute"
             continue
-        if upper.startswith("G92"):
+        if token == "G92":
             e_match = _GCODE_E_RE.search(upper)
             if e_match:
                 try:
@@ -790,7 +886,7 @@ def _parse_gcode_usage_chunk(
                 except Exception:
                     last_e = 0.0
             continue
-        if not (upper.startswith("G0") or upper.startswith("G1")):
+        if token not in ("G0", "G1"):
             continue
 
         e_match = _GCODE_E_RE.search(upper)
@@ -806,10 +902,16 @@ def _parse_gcode_usage_chunk(
             last_e = e_val
         else:
             delta = e_val
+        slot_id = current_slot if current_slot in DEFAULT_SLOTS else ("" if current_slot == "?" else fallback_slot)
+        if delta < 0 and slot_id:
+            retractions[slot_id] = retractions.get(slot_id, 0.0) - delta
+            continue
+        if delta > 0 and slot_id:
+            repaid = min(delta, retractions.get(slot_id, 0.0))
+            delta -= repaid
+            retractions[slot_id] = retractions.get(slot_id, 0.0) - repaid
         if delta <= 0:
             continue
-
-        slot_id = current_slot if current_slot in DEFAULT_SLOTS else fallback_slot
         if not slot_id:
             continue
         delta_mm = float(delta)
@@ -817,15 +919,25 @@ def _parse_gcode_usage_chunk(
             continue
         state.job_track_slot_mm[slot_id] = float(state.job_track_slot_mm.get(slot_id, 0.0)) + delta_mm
         added_total += int(round(delta_mm))
+        chunk_mm[slot_id] = chunk_mm.get(slot_id, 0.0) + delta_mm
+
+    # Conversion is linear; aggregate moves and compute each material once per chunk.
+    factors = {}
+    for slot_id, amount in chunk_mm.items():
         try:
             mat = state.slots.get(slot_id).material if slot_id in state.slots else "OTHER"
-            g_delta = float(mm_to_g(str(mat), float(delta_mm)))
+            if mat not in factors:
+                factors[mat] = float(mm_to_g(str(mat), 1.0))
+            g_delta = factors[mat] * amount
         except Exception:
-            g_delta = 0.0
+            LOGGER.exception("G-code conversion failed for slot %s", slot_id)
+            state.job_track_evidence_error = f"Conversion failed for slot {slot_id}"
+            continue
         if g_delta > 0:
             state.job_track_slot_g[slot_id] = float(state.job_track_slot_g.get(slot_id, 0.0)) + g_delta
             _inc_slot_epoch_consumed(state, slot_id, float(g_delta))
 
+    state.job_track_retractions = retractions
     state.job_track_parser_slot = current_slot
     state.job_track_extruder_mode = mode
     state.job_track_last_e = float(last_e)
@@ -846,22 +958,25 @@ def _track_usage_from_gcode_file(
         return False
 
     if state.job_track_file_path and state.job_track_file_path != gcode_path:
-        state.job_track_last_file_position = 0
-        state.job_track_file_size = 0
-        state.job_track_parser_tail = ""
-        state.job_track_last_e = 0.0
-        state.job_track_parser_slot = ""
+        state.job_track_evidence_error = "G-code file changed during the tracked print"
+        raise ValueError(state.job_track_evidence_error)
     state.job_track_file_path = gcode_path
 
     last_pos = int(state.job_track_last_file_position or 0)
     curr_pos = int(max(0, file_position or 0))
-    if curr_pos <= last_pos:
+    if curr_pos < last_pos:
+        state.job_track_evidence_error = "G-code position moved backwards; print identity is ambiguous"
+        raise ValueError(state.job_track_evidence_error)
+    if curr_pos == last_pos:
         return True
 
     url = _moonraker_file_url(base_url, gcode_path)
-    chunk = _http_get_text_range(url, last_pos, curr_pos - 1)
-    _parse_gcode_usage_chunk(state, chunk, fallback_slot=fallback_slot)
-    state.job_track_last_file_position = curr_pos
+    while last_pos < curr_pos:
+        next_pos = min(curr_pos, last_pos + MAX_GCODE_RANGE)
+        chunk = _http_get_text_range(url, last_pos, next_pos - 1)
+        _parse_gcode_usage_chunk(state, chunk, fallback_slot=fallback_slot)
+        last_pos = next_pos
+        state.job_track_last_file_position = last_pos
     state.job_track_last_mm = _job_track_total_mm(state)
     return True
 
@@ -880,13 +995,18 @@ def _finish_gcode_usage_tracking(
     gcode_path = str(state.job_track_file_path or "").strip()
     file_size = int(state.job_track_file_size or 0)
     last_pos = int(state.job_track_last_file_position or 0)
-    if gcode_path and file_size > last_pos:
-        url = _moonraker_file_url(base_url, gcode_path)
-        chunk = _http_get_text_range(url, last_pos, file_size - 1)
-        _parse_gcode_usage_chunk(state, chunk, fallback_slot=fallback_slot, final=True)
-        state.job_track_last_file_position = file_size
-    else:
-        _parse_gcode_usage_chunk(state, "", fallback_slot=fallback_slot, final=True)
+    if not gcode_path or file_size <= 0:
+        raise ValueError("Final G-code path or size is unavailable; accounting is waiting for complete evidence")
+    if last_pos > file_size:
+        raise ValueError("Parsed G-code position exceeds the reported file size")
+    url = _moonraker_file_url(base_url, gcode_path)
+    while last_pos < file_size:
+        next_pos = min(file_size, last_pos + MAX_GCODE_RANGE)
+        chunk = _http_get_text_range(url, last_pos, next_pos - 1)
+        _parse_gcode_usage_chunk(state, chunk, fallback_slot=fallback_slot, final=next_pos == file_size)
+        last_pos = next_pos
+        state.job_track_last_file_position = last_pos
+    _parse_gcode_usage_chunk(state, "", fallback_slot=fallback_slot, final=True)
     state.job_track_last_mm = _job_track_total_mm(state)
 
 
@@ -1008,10 +1128,9 @@ def load_audits() -> dict:
         except FileNotFoundError:
             return _empty_audit_store()
         except Exception as e:
-            print(f"[AUDITS] load failed: {e}")
-            return _empty_audit_store()
+            raise RuntimeError(f"Audit ledger is unreadable; preserve and reconcile {AUDITS_PATH}: {e}") from e
         if not isinstance(raw, dict):
-            return _empty_audit_store()
+            raise RuntimeError(f"Audit ledger has invalid contents: {AUDITS_PATH}")
         completed = raw.get("completed")
         if not isinstance(completed, list):
             completed = []
@@ -1027,6 +1146,8 @@ def load_audits() -> dict:
 
 def save_audits(store: dict) -> None:
     with AUDIT_LOCK:
+        if AUDITS_PATH.exists():
+            load_audits()
         completed = store.get("completed") if isinstance(store, dict) else []
         active = store.get("active") if isinstance(store.get("active"), dict) else None
         if isinstance(active, dict):
@@ -1203,6 +1324,12 @@ def _audit_ensure_active(
     if not str(job_name or "").strip():
         return None
     late_tracking = bool(late_tracking or _job_track_total_mm(state) > 0)
+    start_key = _live_spoolman_print_key(job_name, start_ts, job_id=job_id)
+    if not state.job_track_start_key and not late_tracking:
+        state.job_track_start_key = start_key
+        state.job_track_start_config = _audit_sync_config(cfg)
+    if isinstance(state.job_track_start_config, dict) and state.job_track_name == job_name and abs(float(state.job_track_started_at or 0) - float(start_ts or 0)) < 1:
+        cfg = {**cfg, **state.job_track_start_config}
     with AUDIT_LOCK:
         store = load_audits()
         active = store.get("active")
@@ -1260,10 +1387,16 @@ def _audit_ensure_active(
 
 def _audit_cfg_for_print(state: AppState, cfg: dict, job_name: str, start_ts: float, job_id: str = "") -> tuple[dict, Optional[dict]]:
     active = _audit_ensure_active(state, cfg, job_name, start_ts, job_id, late_tracking=False)
-    if not isinstance(active, dict):
-        return cfg, None
-    frozen = active.get("config") if isinstance(active.get("config"), dict) else {}
+    frozen = state.job_track_start_config if state.job_track_start_key else None
+    if not isinstance(frozen, dict):
+        out = dict(cfg)
+        out["enabled"] = False
+        out["dry_run"] = True
+        out["slot_mappings"] = {}
+        return out, active
     out = dict(cfg)
+    if isinstance(active, dict) and not str((active.get("config") or {}).get("url") or "").strip():
+        frozen = dict(frozen, url="")
     frozen_url = str(frozen.get("url") or "").strip().rstrip("/")
     out["url"] = frozen_url
     for key in ("sync_mode", "live_min_delta_mm", "timeout_sec"):
@@ -1366,6 +1499,10 @@ def _audit_finalize(
     with AUDIT_LOCK:
         store = load_audits()
         audit = store.get("active")
+        if not isinstance(audit, dict):
+            completed = next((a for a in store.get("completed", []) if isinstance(a, dict) and _audit_matches(a, job_name, start_ts, job_id)), None)
+            if completed is not None:
+                return completed
         if not isinstance(audit, dict) or not _audit_matches(audit, job_name, start_ts, job_id):
             audit = _audit_ensure_active(state, cfg, job_name, start_ts, job_id, late_tracking=True)
             store = load_audits()
@@ -1465,29 +1602,17 @@ def _audit_finalize(
 
         total_expected = float(round(sum(slot_expected.values()), 3))
         normalized_result = str(result or "unknown").lower()
-        if normalized_result in ("interrupted", "standby", "unknown"):
-            verdict = "inconclusive"
-            reasoning = "The print lifecycle did not provide a reliable completed, cancelled, or failed terminal state."
-        elif evidence_missing or comparable_count < len(snapshot_ids):
-            verdict = "inconclusive"
-            reasoning = "The available mappings or before/after used_length snapshots are insufficient to prove the final deduction."
-        elif discrepancies:
-            verdict = "needs_attention"
+        verdict, reasoning = audit_verdict(
+            result=normalized_result, missing=evidence_missing or comparable_count < len(snapshot_ids),
+            discrepancies=bool(discrepancies), total=total_expected, enabled=enabled, dry_run=dry_run,
+        )
+        if discrepancies and verdict == "needs_attention":
             parts = [f"spool #{sid}: expected inventory change {expected:.3f} mm, observed {observed:.3f} mm" for sid, expected, observed in discrepancies]
-            reasoning = "Complete inventory evidence shows a missing or excess deduction (" + "; ".join(parts) + "). External inventory changes may contribute."
-        elif total_expected <= 0.0:
-            verdict = "no_usage"
-            reasoning = "Moonraker and the per-slot tracker reported no capped filament usage for this print."
-        elif not enabled:
-            verdict = "sync_disabled"
-            reasoning = "Spoolman writes were disabled in the configuration frozen at print start."
-        elif dry_run:
-            verdict = "dry_run"
-            reasoning = "The print was audited in dry-run mode; no Spoolman deduction was requested."
-        else:
-            verdict = "verified"
-            reasoning = "Every spool's used_length change matches the expected capped usage within 1 mm."
+            reasoning += " (" + "; ".join(parts) + ")."
 
+        audit["completion_verdict"] = verdict
+        if state.job_track_evidence_error:
+            warnings.append(state.job_track_evidence_error)
         audit["completed_at"] = float(end_ts or _now())
         audit["result"] = normalized_result
         audit["status"] = "completed"
@@ -1599,7 +1724,7 @@ def _audit_spool_records(audit: dict, state: Optional[AppState], spool_id: int) 
 def _audit_blocking_records(audit: dict, state: Optional[AppState], spool_id: int) -> list[dict]:
     return [
         record for record in _audit_spool_records(audit, state, spool_id)
-        if str(record.get("status") or "") in {"timeout_uncertain", "conflict"}
+        if str(record.get("status") or "") in {"timeout_uncertain", "sending", "conflict"} or (record.get("status") == "pending" and int(record.get("attempts") or 0) > 0)
     ]
 
 
@@ -1689,6 +1814,7 @@ def _audit_refresh_after_retry(
     cfg: dict,
     *,
     refresh_note: str = "Final inventory evidence was refreshed after a user-requested safe retry.",
+    acted_spool_id: Optional[int] = None,
 ) -> None:
     """Refresh completed inventory evidence after an explicitly requested manual action."""
     with AUDIT_LOCK:
@@ -1708,9 +1834,26 @@ def _audit_refresh_after_retry(
         }
         spool_ids = {int(k) for k in before if str(k).isdigit()} | {int(k) for k in expected if str(k).isdigit()} | event_ids
         after = _audit_snapshot_spools(spool_ids, cfg)
+        observations = audit.get("reconciliation_observations") or []
+        previous = observations[-1].get("snapshots", {}) if observations else snapshots.get("after", {})
+        unattributed = set()
+        for spool_id in spool_ids:
+            key = str(spool_id)
+            if acted_spool_id is not None and spool_id == int(acted_spool_id):
+                continue
+            old = previous.get(key, {}) if isinstance(previous, dict) else {}
+            new = after.get(key, {})
+            old_used = _audit_number(old.get("used_length_mm")) if isinstance(old, dict) else None
+            new_used = _audit_number(new.get("used_length_mm")) if isinstance(new, dict) else None
+            if old_used is None or new_used is None or abs(new_used - old_used) > AUDIT_TOLERANCE_MM:
+                unattributed.add(key)
+        for previous_observation in observations:
+            unattributed.update(previous_observation.get("unattributed_spools") or [])
         observed_spools = {}
         discrepancies = []
-        missing = bool(audit.get("late_tracking"))
+        missing = bool(unattributed) or bool(audit.get("late_tracking")) or any(
+            event.get("status") == "skipped_unmapped" for event in audit.get("events", []) if isinstance(event, dict)
+        )
         total_observed = 0.0
         compared = 0
         for spool_id in sorted(spool_ids):
@@ -1737,23 +1880,20 @@ def _audit_refresh_after_retry(
                 "observed_mm": observed_mm,
                 "difference_mm": (float(round(observed_mm - expected_mm, 3)) if observed_mm is not None else None),
             }
-        if float(audit.get("expected", {}).get("total_mm", 0.0) or 0.0) <= 0:
-            verdict = "no_usage"
-            reasoning = "Moonraker and the per-slot tracker reported no capped filament usage for this print."
-        elif missing or compared < len(spool_ids):
-            verdict = "inconclusive"
-            reasoning = "The safe retry completed, but before/after used_length evidence is still insufficient."
-        elif discrepancies:
-            verdict = "needs_attention"
-            reasoning = "Inventory evidence after the safe retry still shows a missing or excess deduction."
-        else:
-            verdict = "verified"
-            reasoning = "Inventory evidence after the safe retry matches expected capped usage within 1 mm."
-        audit["snapshots"] = {"before": before, "after": after}
-        audit["observed"] = {
-            "spools": observed_spools,
-            "total_mm": (float(round(total_observed, 3)) if compared else None),
+        verdict, reasoning = audit_verdict(
+            result=audit.get("result"), missing=missing or compared < len(spool_ids),
+            discrepancies=bool(discrepancies), total=float(audit.get("expected", {}).get("total_mm", 0.0) or 0.0),
+            original_inconclusive=audit.get("completion_verdict") == "inconclusive",
+        )
+        audit.setdefault("completion_observed", copy.deepcopy(audit.get("observed") or {}))
+        observation = {
+            "checked_at": _now(), "snapshots": after,
+            "observed": {"spools": observed_spools, "total_mm": (float(round(total_observed, 3)) if compared else None)},
+            "verdict": verdict, "reasoning": reasoning, "note": refresh_note,
+            "unattributed_spools": sorted(unattributed),
         }
+        audit.setdefault("reconciliation_observations", []).append(observation)
+        audit["observed"] = observation["observed"]
         audit["verdict"] = verdict
         audit["reasoning"] = reasoning
         warnings = list(audit.get("warnings") or [])
@@ -1800,6 +1940,7 @@ def _record_usage_matches(existing: dict, used_mm: float, used_g: float, spool_i
         return (
             abs(float(existing.get("used_mm") or 0.0) - float(used_mm or 0.0)) < 0.001
             and abs(float(existing.get("used_g") or 0.0) - float(used_g or 0.0)) < 0.001
+            and (existing.get("spool_id") == spool_id or (existing.get("spool_id") is None and existing.get("status") == "skipped_unmapped" and not existing.get("audit_id")))
         )
     except Exception:
         return False
@@ -1849,13 +1990,21 @@ def _save_spoolman_record(state: AppState, key: str, record: dict) -> None:
     _audit_record_event(key, record)
 
 
+@_serialized(DELIVERY_LOCK)
 def _spoolman_sync_record(state: AppState, key: str, record: dict, cfg: dict) -> dict:
+    # Re-read the durable ledger while holding the delivery lock.
+    if STATE_PATH.exists():
+        durable = load_state()
+        latest_record = (durable.spoolman_sync_records or {}).get(key)
+        if isinstance(latest_record, dict):
+            state.spoolman_sync_records[key] = latest_record
+    load_audits()
     existing = (getattr(state, "spoolman_sync_records", {}) or {}).get(key)
     if isinstance(existing, dict):
         existing_status = str(existing.get("status") or "")
-        if existing_status == "synced":
+        if existing.get("settled_by") or existing_status in ("synced", "conflict"):
             return existing
-        if existing_status == "timeout_uncertain":
+        if existing_status in ("timeout_uncertain", "sending") or (existing_status == "pending" and int(existing.get("attempts") or 0) > 0):
             return existing
         if not _record_usage_matches(existing, record["used_mm"], record["used_g"], record.get("spool_id")):
             conflict = dict(existing)
@@ -1911,29 +2060,50 @@ def _spoolman_sync_record(state: AppState, key: str, record: dict, cfg: dict) ->
         _save_spoolman_record(state, key, record)
         return record
 
-    try:
-        response = _spoolman_use_spool(int(spool_id), float(record.get("used_mm") or 0.0), cfg)
-        record["spoolman_response"] = _audit_compact_response(response)
-        record["status"] = "synced"
-        record["synced_at"] = _now()
-        record["error"] = ""
-        _set_spoolman_status(state, connected=True, last_check_at=_now(), last_error="")
-    except SpoolmanTimeoutError as e:
-        _mark_spoolman_use_uncertain(state, record, int(spool_id), str(e) or "Request timed out.")
-    except SpoolmanHttpError as e:
-        if e.status_code and 400 <= int(e.status_code) < 500 and int(e.status_code) != 408:
-            record["status"] = "failed"
-            record["error"] = str(e)
-            _set_spoolman_status(state, connected=False, last_check_at=_now(), last_error=str(e))
-        else:
-            _mark_spoolman_use_uncertain(
-                state,
-                record,
-                int(spool_id),
-                f"HTTP status {e.status_code}: {e}",
-            )
-    except Exception as e:
-        _mark_spoolman_use_uncertain(state, record, int(spool_id), str(e))
+    with CONTROL_LOCK:
+        current_cfg = _normalize_spoolman_config(load_config())
+        if not current_cfg.get("enabled") or current_cfg.get("dry_run", True):
+            record["status"] = "pending"
+            record["attempts"] = 0
+            record["error"] = "Sync controls changed before dispatch."
+            _save_spoolman_record(state, key, record)
+            return record
+        record["status"] = "sending"
+        _save_spoolman_record(state, key, record)
+        try:
+            response = _spoolman_use_spool(int(spool_id), float(record.get("used_mm") or 0.0), cfg)
+            record["spoolman_response"] = _audit_compact_response(response)
+            record["status"] = "synced"
+            if record.get("sync_phase") == "live":
+                sid = str(record.get("slot") or "")
+                totals = dict(state.job_track_spoolman_live_synced_mm or {})
+                totals[sid] = float(record.get("total_mm_after") or 0)
+                state.job_track_spoolman_live_synced_mm = totals
+                seqs = dict(state.job_track_spoolman_live_seq or {})
+                try:
+                    seqs[sid] = int(key.rsplit(":", 1)[1])
+                except (ValueError, IndexError):
+                    pass
+                state.job_track_spoolman_live_seq = seqs
+            record["synced_at"] = _now()
+            record["error"] = ""
+            _set_spoolman_status(state, connected=True, last_check_at=_now(), last_error="")
+        except SpoolmanTimeoutError as e:
+            _mark_spoolman_use_uncertain(state, record, int(spool_id), str(e) or "Request timed out.")
+        except SpoolmanHttpError as e:
+            if e.status_code and 400 <= int(e.status_code) < 500 and int(e.status_code) != 408:
+                record["status"] = "failed"
+                record["error"] = str(e)
+                _set_spoolman_status(state, connected=False, last_check_at=_now(), last_error=str(e))
+            else:
+                _mark_spoolman_use_uncertain(
+                    state,
+                    record,
+                    int(spool_id),
+                    f"HTTP status {e.status_code}: {e}",
+                )
+        except Exception as e:
+            _mark_spoolman_use_uncertain(state, record, int(spool_id), str(e))
 
     _save_spoolman_record(state, key, record)
     return record
@@ -1942,8 +2112,7 @@ def _spoolman_sync_record(state: AppState, key: str, record: dict, cfg: dict) ->
 def _live_spoolman_print_key(job_name: str, start_ts: float, job_id: Optional[str] = None) -> str:
     if str(job_id or "").strip():
         return _stable_print_key(job_name, start_ts, 0, job_id=job_id)
-    safe_name = str(job_name or "unknown").replace(":", "_")
-    return f"live:{safe_name}:{int(float(start_ts or 0.0))}"
+    return _stable_print_key(job_name, start_ts, 0, job_id=None)
 
 
 def _live_spoolman_maps(state: AppState) -> tuple[dict, dict, dict, dict]:
@@ -1985,12 +2154,14 @@ def _has_blocking_live_spoolman_record(state: AppState, job_key: str, slot_id: s
     for key, rec in records.items():
         if not str(key).startswith(prefix) or not isinstance(rec, dict):
             continue
-        if str(rec.get("status") or "") in ("timeout_uncertain", "conflict"):
+        if str(rec.get("status") or "") in ("timeout_uncertain", "sending", "conflict") or (rec.get("status") == "pending" and int(rec.get("attempts") or 0) > 0):
             return rec
     return None
 
 
 def _plan_spoolman_live_sync_for_current_job(state: AppState) -> None:
+    if state.job_track_evidence_error or state.job_track_range_error:
+        return
     cfg = _normalize_spoolman_config(load_config())
     job_name = str(getattr(state, "job_track_name", "") or "").strip()
     if not job_name:
@@ -2002,7 +2173,7 @@ def _plan_spoolman_live_sync_for_current_job(state: AppState) -> None:
         return
     if not (bool(cfg.get("dry_run", True)) or bool(cfg.get("enabled", False))):
         return
-    job_key = _live_spoolman_print_key(job_name, start_ts, job_id=job_id)
+    job_key = state.job_track_start_key or _live_spoolman_print_key(job_name, start_ts, job_id=job_id)
 
     slot_mm = getattr(state, "job_track_slot_mm", {}) if isinstance(getattr(state, "job_track_slot_mm", {}), dict) else {}
     slot_g = getattr(state, "job_track_slot_g", {}) if isinstance(getattr(state, "job_track_slot_g", {}), dict) else {}
@@ -2018,12 +2189,14 @@ def _plan_spoolman_live_sync_for_current_job(state: AppState) -> None:
     except Exception:
         scale = 1.0
     changed = False
+    if any(float(amount or 0) > float(slot_mm.get(sid, 0) or 0) * scale + 0.001 for sid, amount in synced.items()):
+        return
 
     for sid, total_val in slot_mm.items():
         sid_s = str(sid).strip().upper()
         if sid_s not in DEFAULT_SLOTS:
             continue
-        if sid_s in blocked:
+        if sid_s in blocked or _has_blocking_live_spoolman_record(state, job_key, sid_s):
             continue
         spool_id = mappings.get(sid_s)
         if not spool_id:
@@ -2064,7 +2237,7 @@ def _plan_spoolman_live_sync_for_current_job(state: AppState) -> None:
         changed = True
         if status == "synced":
             synced[sid_s] = total_mm
-        elif status in ("timeout_uncertain", "conflict"):
+        elif status in ("timeout_uncertain", "sending", "conflict"):
             blocked[sid_s] = {
                 "record_key": key,
                 "status": status,
@@ -2090,6 +2263,9 @@ def _plan_spoolman_sync_for_finished_job(
     printer_total_mm: Optional[float] = None,
 ) -> None:
     cfg = _normalize_spoolman_config(load_config())
+    if state.job_track_evidence_error:
+        _audit_finalize(state, cfg, job_name, start_ts, end_ts, "interrupted", str(job_id or ""), printer_total_mm)
+        return
     cfg, audit = _audit_cfg_for_print(state, cfg, job_name, start_ts, str(job_id or ""))
     if not (bool(cfg.get("dry_run", True)) or bool(cfg.get("enabled", False))):
         _audit_finalize(state, cfg, job_name, start_ts, end_ts, result, str(job_id or ""), printer_total_mm)
@@ -2098,11 +2274,14 @@ def _plan_spoolman_sync_for_finished_job(
     slot_mm = getattr(state, "job_track_slot_mm", {}) if isinstance(getattr(state, "job_track_slot_mm", {}), dict) else {}
     slot_g = getattr(state, "job_track_slot_g", {}) if isinstance(getattr(state, "job_track_slot_g", {}), dict) else {}
     mappings = cfg.get("slot_mappings") if isinstance(cfg.get("slot_mappings"), dict) else {}
-    job_key = _stable_print_key(job_name, start_ts, end_ts, job_id=job_id)
+    job_key = state.job_track_start_key or _stable_print_key(job_name, start_ts, end_ts, job_id=job_id)
     live_mode = str(cfg.get("sync_mode") or "") == "live"
-    live_job_key = _live_spoolman_print_key(job_name, start_ts, job_id=job_id)
+    live_job_key = state.job_track_start_key or _live_spoolman_print_key(job_name, start_ts, job_id=job_id)
     live_synced, _, _, live_blocked = _live_spoolman_maps(state)
     capped_slots, _, _ = _capped_slot_usage(state, printer_total_mm)
+    if live_mode and any(float(amount or 0) > float(capped_slots.get(sid, 0) or 0) + 0.001 for sid, amount in live_synced.items()):
+        _audit_finalize(state, cfg, job_name, start_ts, end_ts, "interrupted", str(job_id or ""), printer_total_mm)
+        return
 
     for sid, total_mm in capped_slots.items():
         sid_s = str(sid).strip().upper()
@@ -2162,6 +2341,7 @@ def _plan_spoolman_sync_for_finished_job(
     _audit_finalize(state, cfg, job_name, start_ts, end_ts, result, str(job_id or ""), printer_total_mm)
 
 
+@_serialized(CONTROL_LOCK)
 def _update_spoolman_config(update: dict) -> dict:
     cfg = load_config()
     if not isinstance(cfg, dict):
@@ -2178,6 +2358,7 @@ def _update_spoolman_config(update: dict) -> dict:
     return _normalize_spoolman_config(cfg)
 
 
+@_serialized(CONTROL_LOCK)
 def _update_printer_config(update: dict) -> dict:
     cfg = load_config()
     if not isinstance(cfg, dict):
@@ -2193,6 +2374,7 @@ def _update_printer_config(update: dict) -> dict:
     return normalized
 
 
+@_serialized(CONTROL_LOCK)
 def _update_spoolman_mapping(slot_id: str, spool_id: Optional[int]) -> dict:
     cfg = load_config()
     spool_cfg = _normalize_spoolman_config(cfg)
@@ -2290,8 +2472,10 @@ def _app_update_check(fetch: bool = True) -> dict:
     update_available = bool(current and remote and current != remote)
     current_is_ancestor = _app_update_success(["git", "merge-base", "--is-ancestor", current, remote], timeout=10)
 
-    can_update = bool(update_available and current_is_ancestor and not dirty)
-    if not update_available:
+    can_update = bool(branch == "main" and update_available and current_is_ancestor and not dirty)
+    if branch != "main":
+        message = "Switch to the main branch before using the in-app updater."
+    elif not update_available:
         message = "Already up to date."
     elif dirty:
         message = "Update available, but tracked local changes are present."
@@ -2317,51 +2501,118 @@ def _app_update_check(fetch: bool = True) -> dict:
     }
 
 
+def _update_busy() -> bool:
+    state = load_state()
+    return bool(state.job_track_name)
+
+
 def _schedule_app_restart(delay_sec: float = 2.0) -> None:
     def restart() -> None:
-        os._exit(0)
+        if not DELIVERY_LOCK.acquire(blocking=False):
+            LOGGER.warning("Deferring update restart while a delivery is active")
+            _schedule_app_restart(30)
+            return
+        try:
+            with STATE_LOCK:
+                if _update_busy():
+                    LOGGER.warning("Deferring update restart while a print or delivery is active")
+                    _schedule_app_restart(30)
+                    return
+                os._exit(0)
+        finally:
+            DELIVERY_LOCK.release()
 
     t = threading.Timer(float(delay_sec), restart)
     t.daemon = True
     t.start()
 
 
+def _stage_app_update_env(target: str) -> Path:
+    """Build and verify a separate environment before modifying the checkout."""
+    root = APP_DIR / "data" / "update-envs"
+    root.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="env-", dir=root))
+    try:
+        requirements = _app_update_stdout(["git", "show", f"{target}:requirements.txt"], timeout=10)
+        req_path = stage / "requirements.txt"
+        req_path.write_text(requirements + "\n")
+        env_path = stage / "venv"
+        _app_update_stdout([sys.executable, "-m", "venv", str(env_path)], timeout=120)
+        python = str(env_path / "bin" / "python")
+        _app_update_stdout([python, "-m", "pip", "install", "--quiet", "-r", str(req_path)], timeout=180)
+        _app_update_stdout([python, "-m", "pip", "check"], timeout=60)
+        _app_update_stdout([python, "-c", "import fastapi, uvicorn, pydantic"], timeout=30)
+        return stage
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def _activate_app_update_env(stage: Path) -> None:
+    active = APP_DIR / ".venv"
+    if not active.exists() and not active.is_symlink():
+        raise RuntimeError("The existing app virtual environment is missing; update was not activated.")
+    backup = stage / "previous-venv"
+    link = APP_DIR / f".venv-next-{stage.name}"
+    os.symlink(str(stage / "venv"), link)
+    try:
+        os.replace(active, backup)
+        try:
+            os.replace(link, active)
+        except Exception:
+            os.replace(backup, active)
+            raise
+    finally:
+        if link.is_symlink():
+            link.unlink()
+
+
 def _apply_app_update(*, schedule_restart: bool = True) -> dict:
     if not APP_UPDATE_LOCK.acquire(blocking=False):
-        return {
-            "started": False,
-            "restart_scheduled": False,
-            "message": "An update is already running.",
-        }
+        return {"started": False, "restart_scheduled": False, "message": "An update is already running."}
+    stage = None
+    preserve_stage = False
     try:
+        if _update_busy():
+            return {"started": False, "restart_scheduled": False, "message": "Update deferred while a print or delivery is active."}
         before = _app_update_check(fetch=True)
         if not before.get("can_update"):
             before.update({"started": False, "restart_scheduled": False})
             return before
-
-        _app_update_stdout(["git", "checkout", "-q", "main"], timeout=30)
-        _app_update_stdout(["git", "reset", "--hard", "origin/main"], timeout=60)
-
-        python_exe = sys.executable or str(APP_DIR / ".venv" / "bin" / "python")
-        _app_update_stdout(
-            [python_exe, "-m", "pip", "install", "--quiet", "-r", str(APP_DIR / "requirements.txt")],
-            timeout=180,
-        )
-
+        target = str(before["remote_commit"])
+        previous = str(before["current_commit"])
+        stage = _stage_app_update_env(target)
+        if not DELIVERY_LOCK.acquire(blocking=False):
+            return {"started": False, "restart_scheduled": False, "message": "Update deferred while a delivery is active."}
+        try:
+            with STATE_LOCK:
+                if _update_busy():
+                    return {"started": False, "restart_scheduled": False, "message": "Update deferred while a print or delivery is active."}
+                recheck = _app_update_check(fetch=False)
+                if not recheck.get("can_update") or recheck.get("current_commit") != previous or recheck.get("remote_commit") != target or recheck.get("branch") != "main":
+                    raise RuntimeError("Checkout or update target changed during preparation; update stopped.")
+                _app_update_stdout(["git", "merge", "--ff-only", target], timeout=60)
+                try:
+                    preserve_stage = True
+                    _activate_app_update_env(stage)
+                except Exception:
+                    head = _app_update_stdout(["git", "rev-parse", "HEAD"], timeout=10)
+                    if head != target or _app_update_changed_files():
+                        raise RuntimeError("Environment activation failed; checkout changed and requires manual recovery.")
+                    _app_update_stdout(["git", "reset", "--hard", previous], timeout=60)
+                    raise
+                stage = None  # Activated environment and previous environment are retained for rollback.
+        finally:
+            DELIVERY_LOCK.release()
         after = _app_update_check(fetch=False)
-        after.update(
-            {
-                "started": True,
-                "restart_scheduled": bool(schedule_restart),
-                "previous_commit": before.get("current_commit"),
-                "previous_short": before.get("current_short"),
-                "message": "Update installed. Restarting the app service.",
-            }
-        )
+        after.update({"started": True, "restart_scheduled": bool(schedule_restart), "previous_commit": previous,
+                      "previous_short": _short_commit(previous), "message": "Update installed. Restarting when no print or delivery is active."})
         if schedule_restart:
             _schedule_app_restart()
         return after
     finally:
+        if stage is not None and not preserve_stage:
+            shutil.rmtree(stage, ignore_errors=True)
         APP_UPDATE_LOCK.release()
 
 
@@ -2734,6 +2985,71 @@ def _extract_cfs_slot_data(status: dict) -> tuple[Optional[str], dict]:
 
 
 
+def _record_unconfigured_inconclusive(state: AppState) -> dict:
+    """Keep evidence even when no audit could be armed at print start."""
+    with AUDIT_LOCK:
+        store = load_audits()
+        key = state.job_track_start_key or _stable_print_key(state.job_track_name, state.job_track_started_at, 0, state.job_track_id)
+        existing = next((a for a in store.get("completed", []) if isinstance(a, dict) and a.get("print_key") == key), None)
+        if existing:
+            return existing
+        audit = {
+            "audit_id": _audit_id(key), "print_key": key, "job_id": state.job_track_id,
+            "filename": state.job_track_name, "started_at": state.job_track_started_at,
+            "completed_at": _now(), "status": "completed", "result": "interrupted",
+            "verdict": "inconclusive", "completion_verdict": "inconclusive",
+            "reasoning": "G-code evidence was unavailable; no automatic inventory deduction was made.",
+            "warnings": [state.job_track_evidence_error], "config": state.job_track_start_config or {},
+            "snapshots": {"before": {}, "after": {}},
+            "expected": {"slots": dict(state.job_track_slot_mm), "spools": {}, "total_mm": 0.0},
+            "observed": {"spools": {}, "total_mm": None}, "events": [], "events_dropped": 0,
+        }
+        _audit_complete_in_store(store, audit)
+        save_audits(store)
+        return audit
+
+
+def _reset_finished_tracking(state: AppState, terminal_state: str) -> None:
+    state.job_track_name = ""
+    state.job_track_id = ""
+    state.job_track_started_at = 0.0
+    state.job_track_last_mm = 0
+    state.job_track_printer_used_mm = 0.0
+    state.job_track_slot_mm = {}
+    state.job_track_slot_g = {}
+    state.job_track_last_state = terminal_state
+    state.job_track_file_path = ""
+    state.job_track_last_file_position = 0
+    state.job_track_file_size = 0
+    state.job_track_extruder_mode = "relative"
+    state.job_track_last_e = 0.0
+    state.job_track_retractions = {}
+    state.job_track_evidence_error = ""
+    state.job_track_range_error = ""
+    state.job_track_finalizing = False
+    state.job_track_parser_slot = ""
+    state.job_track_parser_tail = ""
+    state.job_track_spoolman_live_synced_mm = {}
+    state.job_track_spoolman_live_last_attempt_mm = {}
+    state.job_track_spoolman_live_seq = {}
+    state.job_track_spoolman_live_blocked = {}
+    state.job_track_start_key = ""
+    state.job_track_start_config = None
+    state.job_track_finalization_failures = 0
+
+
+async def _drain_to_thread(fn, *args, **kwargs):
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await task
+        except Exception:
+            LOGGER.exception("Poll worker failed while shutting down")
+        raise
+
+
 async def moonraker_poll_loop() -> None:
     cfg = load_config()
     base = (cfg.get("moonraker_url") or "").strip()
@@ -2750,7 +3066,7 @@ async def moonraker_poll_loop() -> None:
     # Best-effort: discover CFS-related objects once, then include them in polling.
     cfs_objects: list[str] = []
     try:
-        cfs_objects = await asyncio.to_thread(_moonraker_cfs_objects, base)
+        cfs_objects = await _drain_to_thread(_moonraker_cfs_objects, base)
     except Exception:
         cfs_objects = []
 
@@ -2758,7 +3074,7 @@ async def moonraker_poll_loop() -> None:
     url = _moonraker_build_url(base, poll_objects)
     last_cfs_discovery = _now()
 
-    native_spoolman_detected, native_spoolman_warning = await asyncio.to_thread(_moonraker_detect_native_spoolman, base)
+    native_spoolman_detected, native_spoolman_warning = await _drain_to_thread(_moonraker_detect_native_spoolman, base)
 
     # Optional: if enabled, we import material/color/name from CFS objects into our local slots.
     cfs_autosync = bool(cfg.get("cfs_autosync", False))
@@ -2772,13 +3088,13 @@ async def moonraker_poll_loop() -> None:
             if not cfs_objects and (_now() - last_cfs_discovery) >= 30.0:
                 last_cfs_discovery = _now()
                 try:
-                    cfs_objects = await asyncio.to_thread(_moonraker_cfs_objects, base)
+                    cfs_objects = await _drain_to_thread(_moonraker_cfs_objects, base)
                     poll_objects = base_objects + cfs_objects
                     url = _moonraker_build_url(base, poll_objects)
                 except Exception:
                     cfs_objects = []
 
-            data = await asyncio.to_thread(_http_get_json, url)
+            data = await _drain_to_thread(_http_get_json, url)
             status = (((data or {}).get("result") or {}).get("status") or {})
             ps = status.get("print_stats") or {}
             vsd = status.get("virtual_sdcard") or {}
@@ -2891,6 +3207,8 @@ async def moonraker_poll_loop() -> None:
                         st.job_track_name = filename
                         st.job_track_id = job_id
                         st.job_track_started_at = _now()
+                        st.job_track_start_key = _live_spoolman_print_key(filename, st.job_track_started_at, job_id=job_id)
+                        st.job_track_start_config = _audit_sync_config(spoolman_cfg_now)
                         st.job_track_last_mm = 0
                         st.job_track_printer_used_mm = 0.0
                         st.job_track_slot_mm = {}
@@ -2901,14 +3219,20 @@ async def moonraker_poll_loop() -> None:
                         st.job_track_file_size = 0
                         st.job_track_extruder_mode = "relative"
                         st.job_track_last_e = 0.0
+                        st.job_track_retractions = {}
+                        st.job_track_evidence_error = ""
+                        st.job_track_range_error = ""
+                        st.job_track_finalizing = False
+                        st.job_track_finalization_failures = 0
                         st.job_track_parser_slot = curr_slot
                         st.job_track_parser_tail = ""
                         st.job_track_spoolman_live_synced_mm = {}
                         st.job_track_spoolman_live_last_attempt_mm = {}
                         st.job_track_spoolman_live_seq = {}
                         st.job_track_spoolman_live_blocked = {}
+                        save_state(st)
                         try:
-                            await asyncio.to_thread(
+                            await _drain_to_thread(
                                 _audit_ensure_active,
                                 st,
                                 spoolman_cfg_now,
@@ -2931,23 +3255,26 @@ async def moonraker_poll_loop() -> None:
                     # print_stats.filament_used follows the live E position and
                     # can move backwards during retractions/tool changes, so it
                     # is not safe as an accumulated counter.
-                    if file_position > 0 and curr_slot:
+                    if "file_position" in vsd and curr_slot and (file_position > 0 or st.job_track_last_file_position > 0):
                         try:
-                            _track_usage_from_gcode_file(
-                                st,
+                            await _drain_to_thread(
+                                _track_usage_from_gcode_file, st,
                                 base_url=base,
                                 filename=filename,
                                 virtual_sdcard=vsd,
                                 file_position=file_position,
                                 fallback_slot=curr_slot,
                             )
+                            st.job_track_range_error = ""
                         except Exception as e:
+                            st.job_track_range_error = str(e)
+                            LOGGER.exception("G-code tracking failed for print %s at byte %s", st.job_track_name, st.job_track_last_file_position)
                             _set_spoolman_status(st, last_error=f"G-code usage parser failed: {e}")
                     st.job_track_last_mm = _job_track_total_mm(st)
                     st.job_track_last_state = ps_state
 
                     try:
-                        await asyncio.to_thread(_plan_spoolman_live_sync_for_current_job, st)
+                        await _drain_to_thread(_plan_spoolman_live_sync_for_current_job, st)
                     except Exception as e:
                         _set_spoolman_status(st, last_error=f"Live Spoolman sync failed: {e}")
 
@@ -2983,16 +3310,70 @@ async def moonraker_poll_loop() -> None:
                         pass
 
                 # Finalize when printing ends (complete/cancel/error/standby)
-                if (not is_printing) and tracking and st.job_track_name:
+                if ps_state in ("complete", "completed", "cancelled", "canceled", "error", "failed") and tracking and st.job_track_name:
+                    tracked_id = str(st.job_track_id or "")
+                    identity_error = ""
+                    if (job_id and tracked_id and job_id != tracked_id) or (filename and filename != st.job_track_name):
+                        identity_error = "Terminal status refers to a different print; reconciliation is required"
+                    elif not job_id and tracked_id:
+                        try:
+                            history = await _drain_to_thread(_moonraker_fetch_history, base, 20)
+                            match = next((entry for entry in history if str(entry.get("job_id") or "") == tracked_id), None)
+                            if not match or str(match.get("status") or "").lower() not in ("complete", "completed", "cancelled", "canceled", "error", "failed"):
+                                identity_error = "Terminal print identity is unavailable in Moonraker history"
+                        except Exception:
+                            LOGGER.exception("Could not reconcile terminal print identity for %s", tracked_id)
+                            identity_error = "Moonraker history is unavailable for terminal identity reconciliation"
+                    elif not filename and not job_id:
+                        identity_error = "Terminal print identity is unavailable"
+                    if identity_error:
+                        _set_spoolman_status(st, last_error=identity_error)
+                        save_state(st)
+                        await asyncio.sleep(interval)
+                        continue
                     try:
-                        _finish_gcode_usage_tracking(
-                            st,
+                        st.job_track_finalizing = True
+                        if not st.job_track_file_path:
+                            st.job_track_file_path = _moonraker_gcode_path(st.job_track_name, vsd)
+                        if file_size > 0:
+                            st.job_track_file_size = max(st.job_track_file_size, file_size)
+                        save_state(st)
+                        if ps_state not in ("complete", "completed"):
+                            if "file_position" not in vsd:
+                                raise ValueError("Terminal file position is unavailable for this interrupted print")
+                            await _drain_to_thread(
+                                _track_usage_from_gcode_file, st, base_url=base,
+                                filename=st.job_track_name, virtual_sdcard=vsd,
+                                file_position=file_position, fallback_slot=curr_slot,
+                            )
+                        await _drain_to_thread(
+                            _finish_gcode_usage_tracking, st,
                             base_url=base,
                             fallback_slot=curr_slot,
                             completed=ps_state in ("complete", "completed"),
                         )
+                        st.job_track_range_error = ""
                     except Exception as e:
+                        st.job_track_range_error = str(e)
+                        LOGGER.exception("Finalization failed for print %s at byte %s", st.job_track_name, st.job_track_last_file_position)
                         _set_spoolman_status(st, last_error=f"G-code usage finalization failed: {e}")
+
+                        if isinstance(e, ValueError) or (isinstance(e, HTTPError) and e.code in (404, 416)):
+                            st.job_track_finalization_failures += 1
+                        if st.job_track_finalization_failures >= 3:
+                            st.job_track_evidence_error = f"Final evidence unavailable after repeated reads: {e}"
+                            _set_spoolman_status(st, last_error=st.job_track_evidence_error)
+                            audit = await _drain_to_thread(
+                                _audit_finalize, st, spoolman_cfg_now, st.job_track_name,
+                                float(st.job_track_started_at or 0), _now(), "interrupted",
+                                str(st.job_track_id or ""), float(st.job_track_printer_used_mm or 0),
+                            )
+                            if audit is None:
+                                await _drain_to_thread(_record_unconfigured_inconclusive, st)
+                            _reset_finished_tracking(st, ps_state)
+                        save_state(st)
+                        await asyncio.sleep(interval)
+                        continue
 
                     # Determine an end timestamp from Creality virtual_sdcard if available
                     end_ts = _now()
@@ -3038,7 +3419,7 @@ async def moonraker_poll_loop() -> None:
                             continue
 
                     try:
-                        await asyncio.to_thread(
+                        await _drain_to_thread(
                             _plan_spoolman_sync_for_finished_job,
                             st,
                             st.job_track_name,
@@ -3050,29 +3431,13 @@ async def moonraker_poll_loop() -> None:
                         )
                     except Exception as e:
                         _set_spoolman_status(st, last_error=f"Spoolman sync planning failed: {e}")
+                        await asyncio.sleep(interval)
+                        continue
 
-                    # Reset tracking
-                    st.job_track_name = ""
-                    st.job_track_id = ""
-                    st.job_track_started_at = 0.0
-                    st.job_track_last_mm = 0
-                    st.job_track_printer_used_mm = 0.0
-                    st.job_track_slot_mm = {}
-                    st.job_track_slot_g = {}
-                    st.job_track_last_state = ps_state
-                    st.job_track_file_path = ""
-                    st.job_track_last_file_position = 0
-                    st.job_track_file_size = 0
-                    st.job_track_extruder_mode = "relative"
-                    st.job_track_last_e = 0.0
-                    st.job_track_parser_slot = ""
-                    st.job_track_parser_tail = ""
-                    st.job_track_spoolman_live_synced_mm = {}
-                    st.job_track_spoolman_live_last_attempt_mm = {}
-                    st.job_track_spoolman_live_seq = {}
-                    st.job_track_spoolman_live_blocked = {}
+                    _reset_finished_tracking(st, ps_state)
             except Exception:
-                pass
+                LOGGER.exception("Print tracking failed for %s", st.job_track_name)
+                raise
 
             # --- Job usage accounting ---
             if filename or used_mm:
@@ -3088,7 +3453,7 @@ async def moonraker_poll_loop() -> None:
             try:
                 now = _now()
                 if (now - last_hist_fetch) >= hist_every_sec:
-                    hist = await asyncio.to_thread(_moonraker_fetch_history, base, 20)
+                    hist = await _drain_to_thread(_moonraker_fetch_history, base, 20)
                     if hist:
                         st.moonraker_history = hist
                     last_hist_fetch = now
@@ -3097,6 +3462,7 @@ async def moonraker_poll_loop() -> None:
 
             save_state(st)
         except Exception as e:
+            LOGGER.exception("Moonraker polling failed")
             st = load_state()
             st.printer_connected = False
             st.printer_last_error = str(e)
@@ -3122,7 +3488,24 @@ async def _restart_moonraker_poll_task() -> None:
 
 
 
-app = FastAPI(title="spoolman-cfs-sync", version="0.1.1")
+@asynccontextmanager
+async def _lifespan(_app):
+    global MOONRAKER_POLL_TASK
+    _ensure_data_files()
+    await _restart_moonraker_poll_task()
+    try:
+        yield
+    finally:
+        if MOONRAKER_POLL_TASK and not MOONRAKER_POLL_TASK.done():
+            MOONRAKER_POLL_TASK.cancel()
+            try:
+                await MOONRAKER_POLL_TASK
+            except asyncio.CancelledError:
+                pass
+        MOONRAKER_POLL_TASK = None
+
+
+app = FastAPI(title="spoolman-cfs-sync", version="0.1.1", lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -3143,12 +3526,6 @@ async def _no_cache_static(request: Request, call_next):
 
 # Static UI on /
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
-@app.on_event("startup")
-async def _startup():
-    _ensure_data_files()
-    await _restart_moonraker_poll_task()
 
 
 @app.get("/")
@@ -3240,7 +3617,7 @@ def api_moonraker_allocate(req: MoonrakerAllocateRequest):
 
 def _ui_state_dict(state: AppState) -> dict:
     """Convert internal AppState to the UI payload the static frontend expects."""
-    d = _model_dump(state)
+    d = state.model_dump(exclude={"spoolman_sync_records", "job_track_start_config"})
     slots_in = d.get("slots", {}) or {}
     slots_out: Dict[str, dict] = {}
     for slot_id, sd in slots_in.items():
@@ -3289,12 +3666,11 @@ def _ui_state_dict(state: AppState) -> dict:
     d.setdefault("cfs_slots", {})
     d.setdefault("cfs_raw", {})
     d.setdefault("spoolman_status", _default_spoolman_status())
-    records = d.get("spoolman_sync_records") if isinstance(d.get("spoolman_sync_records"), dict) else {}
-    recent_records = sorted(
-        records.items(),
+    records = state.spoolman_sync_records or {}
+    recent_records = heapq.nlargest(
+        UI_SYNC_RECORD_LIMIT, records.items(),
         key=lambda item: float(item[1].get("updated_at") or item[1].get("created_at") or 0.0) if isinstance(item[1], dict) else 0.0,
-        reverse=True,
-    )[:UI_SYNC_RECORD_LIMIT]
+    )
     d["spoolman_sync_records"] = dict(recent_records)
     d["printer_config"] = _printer_public_config()
     d["spoolman_config"] = _spoolman_public_config()
@@ -3337,6 +3713,12 @@ def _clear_local_accounting(state: AppState) -> AppState:
     state.job_track_file_size = 0
     state.job_track_extruder_mode = "relative"
     state.job_track_last_e = 0.0
+    state.job_track_retractions = {}
+    state.job_track_evidence_error = ""
+    state.job_track_range_error = ""
+    state.job_track_finalizing = False
+    state.job_track_start_key = ""
+    state.job_track_start_config = None
     state.job_track_parser_slot = ""
     state.job_track_parser_tail = ""
     state.job_track_spoolman_live_synced_mm = {}
@@ -3388,6 +3770,23 @@ def api_ui_state() -> ApiResponse:
     return ApiResponse(result=_ui_state_dict(load_state()))
 
 
+_AUDIT_UNSET = object()
+
+
+def _retry_policy(record: dict, state: AppState, cfg: dict, audit=_AUDIT_UNSET) -> dict:
+    audit_id = str(record.get("audit_id") or "")
+    if audit is _AUDIT_UNSET:
+        audit = _find_audit(audit_id) if audit_id else None
+    initial = retry_eligibility(record, audit, [], cfg)
+    if not initial["can_retry"]:
+        return initial
+    spool_id = record.get("spool_id")
+    if not spool_id and isinstance(audit, dict):
+        spool_id = ((audit.get("config") or {}).get("slot_mappings") or {}).get(str(record.get("slot") or "").upper())
+    related = _audit_spool_records(audit, state, spool_id) if isinstance(audit, dict) and spool_id else []
+    return retry_eligibility(record, audit, related, cfg)
+
+
 @app.get("/api/ui/audits", response_model=ApiResponse)
 def api_ui_audits() -> ApiResponse:
     store = load_audits()
@@ -3395,11 +3794,13 @@ def api_ui_audits() -> ApiResponse:
     if isinstance(store.get("active"), dict):
         audits.append(_audit_summary(store["active"]))
     audits.extend(_audit_summary(a) for a in store.get("completed", []) if isinstance(a, dict))
-    records = load_state().spoolman_sync_records or {}
+    state = load_state()
+    records = state.spoolman_sync_records or {}
+    cfg = _normalize_spoolman_config(load_config())
     legacy = [
-        {"record_key": key, **record}
+        {"record_key": key, **record, "retry_eligibility": _retry_policy(record, state, cfg)}
         for key, record in sorted(
-            ((k, v) for k, v in records.items() if isinstance(v, dict) and not v.get("audit_id")),
+            ((k, v) for k, v in records.items() if isinstance(v, dict) and not v.get("audit_id") and not v.get("details_archived")),
             key=lambda item: float(item[1].get("updated_at") or item[1].get("created_at") or 0.0),
             reverse=True,
         )[:UI_SYNC_RECORD_LIMIT]
@@ -3414,7 +3815,8 @@ def api_ui_audit_detail(audit_id: str) -> ApiResponse:
         raise HTTPException(status_code=404, detail="Unknown print audit")
     state = load_state()
     cfg = _normalize_spoolman_config(load_config())
-    return ApiResponse(result={"audit": audit, "remediation": _audit_remediation(audit, state, cfg)})
+    eligibility = {key: _retry_policy(record, state, cfg, audit) for key, record in (state.spoolman_sync_records or {}).items() if isinstance(record, dict) and record.get("audit_id") == audit_id}
+    return ApiResponse(result={"audit": audit, "remediation": _audit_remediation(audit, state, cfg), "retry_eligibility": eligibility})
 
 
 def _sanitized_audit_export(value: Any) -> Any:
@@ -3545,6 +3947,7 @@ def api_ui_spoolman_spools() -> ApiResponse:
 
 
 @app.post("/api/ui/spoolman/retry", response_model=ApiResponse)
+@_serialized(DELIVERY_LOCK)
 def api_ui_spoolman_retry(req: UiSpoolmanRetryRequest) -> ApiResponse:
     st = load_state()
     key = (req.record_key or "").strip()
@@ -3552,28 +3955,14 @@ def api_ui_spoolman_retry(req: UiSpoolmanRetryRequest) -> ApiResponse:
     if not isinstance(rec, dict):
         raise HTTPException(status_code=404, detail="Unknown Spoolman sync record")
     status = str(rec.get("status") or "")
-    if str(rec.get("sync_phase") or "") == "audit_fix":
-        raise HTTPException(
-            status_code=409,
-            detail="Audit corrections require a fresh inventory check and cannot be retried from Sync now.",
-        )
-    if status == "timeout_uncertain":
-        raise HTTPException(
-            status_code=409,
-            detail="Timeout-uncertain records are not automatically retryable. Verify Spoolman inventory first.",
-        )
-    if str(rec.get("sync_phase") or "") == "live":
-        raise HTTPException(
-            status_code=409,
-            detail="Live sync records are reconciled by later live chunks or the final sync record.",
-        )
-    if status not in ("failed", "pending", "skipped_invalid_spool", "skipped_unmapped", "dry_run"):
-        raise HTTPException(status_code=409, detail=f"Record with status {status!r} cannot be retried")
     cfg = _normalize_spoolman_config(load_config())
+    audit_id = str(rec.get("audit_id") or "").strip()
+    audit = _find_audit(audit_id) if audit_id else None
+    policy = _retry_policy(rec, st, cfg, audit)
+    if not policy["can_retry"]:
+        raise HTTPException(status_code=409, detail=policy["reason"])
     retry_record = dict(rec)
     sid = str(retry_record.get("slot") or "").strip().upper()
-    audit_id = str(retry_record.get("audit_id") or "").strip()
-    audit = _find_audit(audit_id) if audit_id else None
     frozen = audit.get("config") if isinstance(audit, dict) and isinstance(audit.get("config"), dict) else {}
     if isinstance(audit, dict):
         frozen_url = str(frozen.get("url") or "").strip().rstrip("/")
@@ -3585,10 +3974,40 @@ def api_ui_spoolman_retry(req: UiSpoolmanRetryRequest) -> ApiResponse:
         mappings = {}
     if sid in mappings:
         retry_record["spool_id"] = mappings.get(sid)
-    _spoolman_sync_record(st, key, retry_record, cfg)
+    if isinstance(audit, dict) and retry_record.get("spool_id"):
+        spool_id = int(retry_record["spool_id"])
+        records = _audit_spool_records(audit, st, spool_id)
+        outstanding = [r for r in records if r.get("sync_phase") != "audit_fix" and r.get("status") in ("failed", "pending", "skipped_invalid_spool") and not r.get("settled_by")]
+        if len(outstanding) > 1:
+            raise HTTPException(status_code=409, detail="Multiple records share this spool; reconcile the combined balance before retrying.")
+        snapshots = audit.get("snapshots") or {}
+        observations = audit.get("reconciliation_observations") or []
+        latest = observations[-1].get("snapshots", {}) if observations else snapshots.get("after", {})
+        prior = latest.get(str(spool_id), {}) if isinstance(latest, dict) else {}
+        expected_used = _audit_number(prior.get("used_length_mm")) if isinstance(prior, dict) else None
+        try:
+            fresh = _spoolman_get_spool(spool_id, cfg)
+            current_used = _audit_first_number(fresh, "used_length", "used_length_mm")
+        except Exception as e:
+            raise HTTPException(status_code=409, detail=f"Cannot establish current inventory for retry: {e}") from e
+        before = (snapshots.get("before") or {}).get(str(spool_id), {})
+        before_used = _audit_number(before.get("used_length_mm")) if isinstance(before, dict) else None
+        expected = _audit_expected_inventory_change(audit, spool_id)
+        if expected_used is None or current_used is None or before_used is None or expected is None or abs(current_used - expected_used) > AUDIT_TOLERANCE_MM:
+            raise HTTPException(status_code=409, detail="Inventory evidence changed or is unavailable; review before retrying.")
+        if status == "dry_run":
+            if abs(current_used - before_used) > AUDIT_TOLERANCE_MM:
+                raise HTTPException(status_code=409, detail="Inventory changed since the dry-run print began; review before conversion.")
+        else:
+            missing = max(0.0, expected - (current_used - before_used))
+            if float(retry_record.get("used_mm") or 0.0) > missing + AUDIT_TOLERANCE_MM:
+                raise HTTPException(status_code=409, detail="The individual retry exceeds the remaining spool balance.")
+    delivered = _spoolman_sync_record(st, key, retry_record, cfg)
     if audit_id:
-        _audit_refresh_after_retry(audit_id, cfg)
-    return ApiResponse(result=_ui_state_dict(load_state()))
+        _audit_refresh_after_retry(audit_id, cfg, acted_spool_id=retry_record.get("spool_id"))
+    result = _ui_state_dict(load_state())
+    result["retry"] = {"record_key": key, "status": delivered.get("status"), "error": delivered.get("error", "")}
+    return ApiResponse(result=result)
 
 
 @app.post("/api/ui/spoolman/audit-fix", response_model=ApiResponse)
@@ -3644,12 +4063,20 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
         if checked_used_mm is None:
             raise HTTPException(status_code=409, detail="Spoolman did not return used_length for this spool; correction is blocked.")
 
+        observations = audit.get("reconciliation_observations") or []
+        last_snapshots = observations[-1].get("snapshots", {}) if observations else snapshots.get("after", {})
+        last_snapshot = last_snapshots.get(str(spool_id), {}) if isinstance(last_snapshots, dict) else {}
+        last_used = _audit_number(last_snapshot.get("used_length_mm")) if isinstance(last_snapshot, dict) else None
+        if last_used is None or abs(checked_used_mm - last_used) > AUDIT_TOLERANCE_MM:
+            raise HTTPException(status_code=409, detail="Inventory changed since the last recorded evidence; review intervening activity before correction.")
+
         fresh_observed_mm = float(round(checked_used_mm - before_used_mm, 3))
         fresh_difference_mm = float(round(fresh_observed_mm - expected_mm, 3))
         if fresh_observed_mm < -AUDIT_TOLERANCE_MM:
             _audit_refresh_after_retry(
                 audit_id,
                 evidence_cfg,
+                acted_spool_id=spool_id,
                 refresh_note="Final inventory evidence was refreshed after an audit correction check found an unexpected used_length decrease.",
             )
             raise HTTPException(status_code=409, detail="Spoolman used_length decreased since the audit; correct it manually after review.")
@@ -3657,6 +4084,7 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
             _audit_refresh_after_retry(
                 audit_id,
                 evidence_cfg,
+                acted_spool_id=spool_id,
                 refresh_note="Final inventory evidence was refreshed after an audit correction check found an excess deduction.",
             )
             raise HTTPException(status_code=409, detail="Spoolman now shows an excess deduction; corrections only address confirmed shortfalls.")
@@ -3665,6 +4093,7 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
             _audit_refresh_after_retry(
                 audit_id,
                 evidence_cfg,
+                acted_spool_id=spool_id,
                 refresh_note="Final inventory evidence was refreshed after an audit correction check found no remaining shortfall.",
             )
             refreshed = _find_audit(audit_id) or audit
@@ -3677,6 +4106,7 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
             _audit_refresh_after_retry(
                 audit_id,
                 evidence_cfg,
+                acted_spool_id=spool_id,
                 refresh_note="Final inventory evidence was refreshed after an audit correction check found a changed shortfall.",
             )
             raise HTTPException(
@@ -3717,9 +4147,15 @@ def api_ui_spoolman_audit_fix(req: UiSpoolmanAuditFixRequest) -> ApiResponse:
             "audit_checked_used_length_mm": float(round(checked_used_mm, 3)),
         })
         corrected = _spoolman_sync_record(state, key, record, write_cfg)
+        if corrected.get("status") == "synced":
+            for prior in state.spoolman_sync_records.values():
+                if isinstance(prior, dict) and prior.get("audit_id") == audit_id and prior.get("spool_id") == spool_id and prior.get("sync_phase") != "audit_fix" and prior.get("status") != "synced":
+                    prior["settled_by"] = key
+            save_state(state)
         _audit_refresh_after_retry(
             audit_id,
             write_cfg,
+            acted_spool_id=spool_id,
             refresh_note="Final inventory evidence was refreshed after a user-confirmed audit correction.",
         )
         refreshed = _find_audit(audit_id) or audit

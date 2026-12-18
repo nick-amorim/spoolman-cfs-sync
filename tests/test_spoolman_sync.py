@@ -120,7 +120,7 @@ def test_save_state_writes_valid_json_without_leaving_temp_file(monkeypatch, tmp
 
 def test_stable_print_key_prefers_moonraker_job_id():
     assert appmod._stable_print_key("part.gcode", 10, 20, job_id="abc-123") == "moonraker:abc-123"
-    assert appmod._stable_print_key("part.gcode", 10.4, 20.9) == "local:part.gcode:10:20"
+    assert appmod._stable_print_key("part.gcode", 10.4, 20.9) == "local:part.gcode:10:0"
 
 
 def test_current_job_id_is_best_effort_across_sources():
@@ -306,55 +306,32 @@ def test_app_update_check_blocks_dirty_checkout(monkeypatch, tmp_path):
     assert "local changes" in result["message"]
 
 
-def test_apply_app_update_resets_to_origin_and_installs_requirements(monkeypatch, tmp_path):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "requirements.txt").write_text("fastapi\n")
-    monkeypatch.setattr(appmod, "APP_DIR", tmp_path)
-    monkeypatch.setattr(appmod, "APP_UPDATE_LOCK", appmod.threading.Lock())
+def test_apply_app_update_stages_before_fast_forward(monkeypatch, tmp_path):
     calls = []
-
-    def fake_run(args, *, timeout=30.0, check=True):
+    previous, target = "1" * 40, "2" * 40
+    state = {"head": previous}
+    def check(fetch=True):
+        return {"can_update": state["head"] == previous, "current_commit": state["head"], "remote_commit": target, "branch": "main"}
+    def stage(commit):
+        calls.append(("stage", commit))
+        path = tmp_path / "stage"
+        path.mkdir()
+        return path
+    def command(args, **kwargs):
         calls.append(tuple(args))
-        cmd = tuple(args)
-        if cmd == ("git", "rev-parse", "--is-inside-work-tree"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="true\n", stderr="")
-        if cmd == ("git", "fetch", "--quiet", "origin", "main"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if cmd == ("git", "rev-parse", "HEAD"):
-            stdout = "1111111111111111111111111111111111111111\n"
-            if ("git", "reset", "--hard", "origin/main") in calls:
-                stdout = "2222222222222222222222222222222222222222\n"
-            return appmod.subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
-        if cmd == ("git", "rev-parse", "origin/main"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="2222222222222222222222222222222222222222\n", stderr="")
-        if cmd == ("git", "rev-parse", "--abbrev-ref", "HEAD"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
-        if cmd == ("git", "status", "--porcelain", "--untracked-files=no"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if cmd[:3] == ("git", "merge-base", "--is-ancestor"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if cmd[:2] == ("git", "config"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if cmd == ("git", "checkout", "-q", "main"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if cmd == ("git", "reset", "--hard", "origin/main"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if len(cmd) >= 4 and cmd[1:4] == ("-m", "pip", "install"):
-            return appmod.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        raise AssertionError(args)
-
-    monkeypatch.setattr(appmod, "_run_app_update_cmd", fake_run)
-    monkeypatch.setattr(appmod, "_schedule_app_restart", lambda delay_sec=2.0: calls.append(("restart", str(delay_sec))))
-
-    result = appmod._apply_app_update(schedule_restart=True)
-
-    assert result["started"] is True
-    assert result["restart_scheduled"] is True
-    assert ("git", "config", "--global", "--add", "safe.directory", str(tmp_path)) in calls
-    assert ("git", "checkout", "-q", "main") in calls
-    assert ("git", "reset", "--hard", "origin/main") in calls
-    assert any(cmd[1:4] == ("-m", "pip", "install") for cmd in calls)
-    assert ("restart", "2.0") in calls
+        if args[:3] == ["git", "merge", "--ff-only"]:
+            state["head"] = args[3]
+        return ""
+    monkeypatch.setattr(appmod, "_app_update_check", check)
+    monkeypatch.setattr(appmod, "_stage_app_update_env", stage)
+    monkeypatch.setattr(appmod, "_activate_app_update_env", lambda path: calls.append(("activate", str(path))))
+    monkeypatch.setattr(appmod, "_app_update_stdout", command)
+    monkeypatch.setattr(appmod, "_schedule_app_restart", lambda: calls.append(("restart",)))
+    result = appmod._apply_app_update()
+    assert result["started"] and result["restart_scheduled"]
+    assert calls[0] == ("stage", target)
+    assert ("git", "merge", "--ff-only", target) in calls
+    assert calls[-1] == ("restart",)
 
 
 def test_gcode_parser_maps_orca_tool_indexes_to_cfs_slots(monkeypatch, state):
@@ -399,8 +376,8 @@ def test_gcode_parser_handles_absolute_mode_and_g92(state):
         final=True,
     )
 
-    assert state.job_track_slot_mm["1B"] == pytest.approx(2.75)
-    assert appmod._job_track_total_mm(state) == 3
+    assert state.job_track_slot_mm["1B"] == pytest.approx(2.25)
+    assert appmod._job_track_total_mm(state) == 2
 
 
 def test_gcode_parser_persists_partial_line_between_chunks(state):
@@ -490,7 +467,7 @@ def test_unmapped_finished_job_records_skip_without_network(monkeypatch, state):
 
     appmod._plan_spoolman_sync_for_finished_job(state, "part.gcode", 10, 20, "complete")
 
-    rec = state.spoolman_sync_records["local:part.gcode:10:20:1A"]
+    rec = state.spoolman_sync_records["local:part.gcode:10:0:1A"]
     assert rec["status"] == "skipped_unmapped"
     assert rec["spool_id"] is None
 
@@ -501,6 +478,9 @@ def test_dry_run_records_mapped_usage_without_network(monkeypatch, state):
     monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": spoolman_config(dry_run=True, mappings={"1A": 12})})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id, "used_length": 10})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda *args, **kwargs: pytest.fail("network called"))
+
+    state.job_track_start_key = appmod._live_spoolman_print_key("part.gcode", 10, job_id="job-123")
+    state.job_track_start_config = appmod._audit_sync_config(appmod._normalize_spoolman_config(appmod.load_config()))
 
     appmod._plan_spoolman_sync_for_finished_job(state, "part.gcode", 10, 20, "complete", job_id="job-123")
 
@@ -513,6 +493,7 @@ def test_dry_run_records_mapped_usage_without_network(monkeypatch, state):
 def test_real_sync_validates_spool_and_posts_length_once(monkeypatch, state):
     calls = []
     cfg = spoolman_config(enabled=True, dry_run=False, mappings={"1A": 12})
+    monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": cfg})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda spool_id, used_mm, cfg=None: calls.append((spool_id, used_mm)) or {})
 
@@ -544,6 +525,9 @@ def test_live_sync_posts_threshold_chunks_and_checkpoints(monkeypatch, state):
     monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": cfg})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda spool_id, used_mm, cfg=None: calls.append((spool_id, used_mm)) or {})
+
+    state.job_track_start_key = appmod._live_spoolman_print_key("part.gcode", 10, job_id="job-123")
+    state.job_track_start_config = appmod._audit_sync_config(appmod._normalize_spoolman_config(appmod.load_config()))
 
     appmod._plan_spoolman_live_sync_for_current_job(state)
 
@@ -588,6 +572,9 @@ def test_live_sync_caps_parser_usage_to_printer_reported_total(monkeypatch, stat
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda spool_id, used_mm, cfg=None: calls.append((spool_id, used_mm)) or {})
 
+    state.job_track_start_key = appmod._live_spoolman_print_key("part.gcode", 10, job_id="job-123")
+    state.job_track_start_config = appmod._audit_sync_config(appmod._normalize_spoolman_config(appmod.load_config()))
+
     appmod._plan_spoolman_live_sync_for_current_job(state)
 
     assert calls == [(16, 50.0), (10, 150.0)]
@@ -604,6 +591,9 @@ def test_live_final_sync_posts_only_unsynced_remainder(monkeypatch, state):
     monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": cfg})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda spool_id, used_mm, cfg=None: calls.append((spool_id, used_mm)) or {})
+
+    state.job_track_start_key = appmod._live_spoolman_print_key("part.gcode", 10, job_id="job-123")
+    state.job_track_start_config = appmod._audit_sync_config(appmod._normalize_spoolman_config(appmod.load_config()))
 
     appmod._plan_spoolman_sync_for_finished_job(state, "part.gcode", 10, 20, "complete", job_id="job-123")
 
@@ -624,6 +614,9 @@ def test_live_final_sync_caps_parser_total_to_printer_reported_total(monkeypatch
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
     monkeypatch.setattr(appmod, "_spoolman_use_spool", lambda spool_id, used_mm, cfg=None: calls.append((spool_id, used_mm)) or {})
 
+    state.job_track_start_key = appmod._live_spoolman_print_key("10x5mm-magnet-dispenser-barrel_PLA_1h17m.gcode", 10, job_id="")
+    state.job_track_start_config = appmod._audit_sync_config(appmod._normalize_spoolman_config(appmod.load_config()))
+
     appmod._plan_spoolman_sync_for_finished_job(
         state,
         "10x5mm-magnet-dispenser-barrel_PLA_1h17m.gcode",
@@ -634,7 +627,7 @@ def test_live_final_sync_caps_parser_total_to_printer_reported_total(monkeypatch
     )
 
     assert calls == [(1, pytest.approx(7371.626, abs=0.001))]
-    rec = state.spoolman_sync_records["local:10x5mm-magnet-dispenser-barrel_PLA_1h17m.gcode:10:20:1C:final"]
+    rec = state.spoolman_sync_records["local:10x5mm-magnet-dispenser-barrel_PLA_1h17m.gcode:10:0:1C:final"]
     assert rec["sync_phase"] == "final"
     assert rec["used_mm"] == pytest.approx(7371.626, abs=0.001)
 
@@ -718,6 +711,7 @@ def test_existing_record_with_different_usage_becomes_conflict(monkeypatch, stat
 )
 def test_uncertain_use_failures_become_timeout_uncertain(monkeypatch, state, error):
     cfg = spoolman_config(enabled=True, dry_run=False, mappings={"1A": 12})
+    monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": cfg})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
 
     def fail_use(*args, **kwargs):
@@ -733,6 +727,7 @@ def test_uncertain_use_failures_become_timeout_uncertain(monkeypatch, state, err
 
 def test_clean_use_rejection_remains_retryable_failure(monkeypatch, state):
     cfg = spoolman_config(enabled=True, dry_run=False, mappings={"1A": 12})
+    monkeypatch.setattr(appmod, "load_config", lambda: {"spoolman": cfg})
     monkeypatch.setattr(appmod, "_spoolman_get_spool", lambda spool_id, cfg=None: {"id": spool_id})
 
     def fail_use(*args, **kwargs):
