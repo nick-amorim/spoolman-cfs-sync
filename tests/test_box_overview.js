@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-function element() { return {attrs:{}, children:[], style:{}, classList:{add(){},remove(){},toggle(){}}, setAttribute(k,v){this.attrs[k]=v}, appendChild(x){this.children.push(x)}, addEventListener(){}}; }
+function element() { const classes = new Set(); return {attrs:{}, children:[], dataset:{}, style:{}, classList:{add(x){classes.add(x)},remove(x){classes.delete(x)},toggle(){},contains(x){return classes.has(x)}}, setAttribute(k,v){this.attrs[k]=v}, appendChild(x){this.children.push(x)}, addEventListener(){}}; }
 const sandbox = {console, localStorage:{getItem:()=>null}, document:{readyState:'loading',createElement:element,createElementNS:element}, window:{addEventListener(){}}};
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync('static/app.js','utf8'), sandbox);
@@ -41,3 +41,29 @@ assert.equal(sandbox.sourceDescription('Hyper PLA-CF', 'PLA-CF', '#000000'), 'Hy
 assert.equal(sandbox.sourceDescription('Generic PLA-CF', 'PLA', '#000000'), 'Generic PLA-CF · PLA · #000000');
 assert.equal(sandbox.sourceDescription('Generic PETG', 'PLA', '#FFFFFF'), 'Generic PETG · PLA · #FFFFFF');
 assert.ok(reel.children.some(n => n.attrs.d && n.attrs.d.startsWith('M114 86')));
+
+// Mapped reels use the inventory color even when the printer disagrees.
+const loaded = {id:6, remaining_weight:34, filament:{material:'PLA',color_hex:'aabbcc'}};
+sandbox.findSpool = id => Number(id) === 6 ? loaded : null;
+const cardState = {cfs_connected:true,cfs_slots:{'1B':{present:true,material:'PLA',color:'#112233'}},spoolman_config:{slot_mappings:{'1B':6}}};
+function facts(card) { return card.children.find(n => n.className === 'bay-info'); }
+function rowValues(info) { return info.children[0].children.map(row => row.children.map(child => child.textContent)); }
+const card = () => sandbox.buildSlotCard(cardState, cardState.cfs_slots, '1B');
+function reelFill(bay) {
+  const reel = bay.children.find(n => n.attrs.class === 'reel');
+  return reel.children.find(n => n.attrs.r === '99')?.attrs.fill;
+}
+const info = facts(card());
+assert.equal(reelFill(card()), '#AABBCC');
+assert.deepEqual(rowValues(info), [['Material','PLA'],['Spool ID','#6'],['Remaining','34.0 g']]);
+assert.equal(info.children[1].className, 'bay-status diff');
+assert.equal(info.children[0].classList.contains('low-weight'), true);
+loaded.filament.color_hex = null;
+assert.equal(reelFill(card()), undefined);
+cardState.spoolman_config.slot_mappings['1B'] = null;
+assert.equal(reelFill(card()), '#112233');
+cardState.spoolman_config.slot_mappings['1B'] = 999;
+assert.equal(reelFill(card()), undefined);
+assert.match(css, /\.bay-info\s*\{[^}]*flex-direction:column[^}]*width:100%/);
+assert.match(css, /\.bay-facts\s*\{[^}]*width:100%/);
+assert.doesNotMatch(css, /\.bay-info\s*\{[^}]*align-items:flex-start;\s*gap:8px/);

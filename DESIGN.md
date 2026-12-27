@@ -152,7 +152,7 @@ components:
 
 **Creative North Star: "The Printer Control Panel"**
 
-The owner can look from a physical feeder to the screen and find the same slot by position and ID. Large wound reels show filament color. Aligned rows underneath give the owner material, spool ID and remaining weight in a consistent order.
+The owner can look from a physical feeder to the screen and find the same slot by position and ID. Large wound reels show filament color. Full-width rows show material, spool ID and remaining weight. The comparison badge sits below the rows, aligned to the left.
 
 Graphite keeps the reels distinct in low light. Blue shows where the owner is working. A difference stays visible in amber even when the owner selects that slot.
 
@@ -190,7 +190,7 @@ The selected ID (32px) and bay IDs (24px desktop, 20px phone) use extra bold wei
 
 Desktop content uses the full width with side gutters (32px). Four equal bays share a row with gaps (12px). The shared comparison places the ID, sources, facts and actions in four columns separated by 24px.
 
-At 900px and below, actions move to their own row. At 820px the connection strip moves below the brand. At 720px the gutters shrink to 14px, bays form two columns and comparison sections stack. At 360px bay padding drops to 8px. A separate container query stacks the badge below the facts when the bay content is at most 270px wide.
+At 900px and below, actions move to their own row. At 820px the connection strip moves below the brand. At 720px the gutters shrink to 14px, bays form two columns and comparison sections stack. At 360px bay padding drops to 8px.
 
 ## Elevation & Depth
 
