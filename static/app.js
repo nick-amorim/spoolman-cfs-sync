@@ -200,8 +200,8 @@ function findSpool(id) {
 }
 
 async function loadSpoolmanSpools(force = false) {
-  if (spoolmanSpools.length && !force) return spoolmanSpools;
   if (spoolmanSpoolsLoadingPromise) return spoolmanSpoolsLoadingPromise;
+  if (spoolmanSpools.length && !force) return spoolmanSpools;
   const status = $("spoolmanPickerStatus");
   if (status) status.textContent = "Loading spools…";
   spoolmanSpoolsLoadingPromise = (async () => {
@@ -376,71 +376,101 @@ let cfsEditorGeneration = 0;
 async function openCfsMaterial(slot, spoolId) {
   const modal = $("cfsMaterialModal"), profile = $("cfsMaterialProfile");
   const status = $("cfsMaterialStatus"), preview = $("cfsMaterialPreview"), apply = $("cfsMaterialApply");
-  let token = null, revision = 0;
+  const save = $("cfsMaterialSaveProfile"), previewButton = $("cfsMaterialPreviewButton");
+  let token = null, revision = 0, busy = true, ready = false, expiryTimer = null, deadline = 0;
   const generation = ++cfsEditorGeneration;
   const active = () => generation === cfsEditorGeneration && !modal.hidden;
-  const save = $("cfsMaterialSaveProfile"), previewButton = $("cfsMaterialPreviewButton");
-  save.disabled = true; previewButton.disabled = true; profile.disabled = true;
+  const updateControls = () => {
+    const unavailable = busy || !ready || !profile.value;
+    save.disabled = unavailable; previewButton.disabled = unavailable;
+    profile.disabled = busy || !ready;
+    apply.disabled = busy || !token;
+  };
+  const clearPreview = () => {
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
+    expiryTimer = null; token = null; deadline = 0; apply.hidden = true; preview.textContent = "";
+    updateControls();
+  };
   save.onclick = null; previewButton.onclick = null; apply.onclick = null;
   $("cfsMaterialHistory").textContent = "";
-  modal.hidden = false;
+  modal.hidden = false; profile.innerHTML = "";
   $("cfsMaterialTitle").textContent = `Configure CFS ${slot}`;
   $("cfsMaterialSub").textContent = `Mapped spool #${spoolId}`;
-  status.textContent = "Loading printer material library…";
-  preview.textContent = ""; apply.hidden = true; profile.innerHTML = "";
-  const close = () => { modal.hidden = true; token = null; cfsEditorGeneration++; };
+  status.textContent = "Loading spool and printer material library…";
+  clearPreview(); updateControls();
+  const close = () => { clearPreview(); modal.hidden = true; cfsEditorGeneration++; };
   $("cfsMaterialClose").onclick = close; $("cfsMaterialBackdrop").onclick = close;
-  profile.onchange = () => { revision++; token = null; apply.hidden = true; preview.textContent = ""; save.disabled = !profile.value; previewButton.disabled = !profile.value; };
+  profile.onchange = () => { revision++; clearPreview(); status.textContent = "Profile changed; preview before applying."; };
   try {
-    const data = (await getJson(`/api/ui/cfs-materials/${encodeURIComponent(slot)}`)).result;
+    // The dashboard can open before its background spool request completes.
+    const [, response] = await Promise.all([
+      loadSpoolmanSpools(), getJson(`/api/ui/cfs-materials/${encodeURIComponent(slot)}`),
+    ]);
+    if (!active()) return;
+    if (!findSpool(spoolId)) await loadSpoolmanSpools(true);
     if (!active()) return;
     const spool = findSpool(spoolId), filamentId = spool?.filament?.id;
+    if (!spool || !filamentId) throw new Error("Mapped spool or filament is unavailable. Close and try again.");
+    const data = response.result;
+    if (!active()) return;
     const matching = data.profiles.filter(p => p.type.toUpperCase() === spoolMaterial(spool));
     for (const p of matching) profile.appendChild(el("option", { text: `${p.vendor} · ${p.name} (${p.type})`, attrs: { value: p.rfid } }));
     let saved = null;
-    if (filamentId) { try { saved = (await getJson(`/api/ui/cfs-materials/preference/${encodeURIComponent(filamentId)}`)).result.profile_id; } catch (_) {} }
+    try { saved = (await getJson(`/api/ui/cfs-materials/preference/${encodeURIComponent(filamentId)}`)).result.profile_id; } catch (_) { /* Optional preference. */ }
     if (!active()) return;
     const generic = matching.filter(p => p.vendor.toLowerCase() === "generic" && p.name.toLowerCase() === `generic ${p.type.toLowerCase()}`);
     profile.value = matching.some(p => p.rfid === saved) ? saved : (generic.length === 1 ? generic[0].rfid : "");
     if (!profile.value && matching.length) profile.selectedIndex = -1;
-    save.disabled = !profile.value; previewButton.disabled = !profile.value; profile.disabled = !matching.length;
+    ready = matching.length > 0;
     status.textContent = data.reason || (!matching.length ? "No compatible printer profile found." : !latestState?.printer_config?.cfs_material_writes ? "Enable CFS material changes in Settings before applying." : "Choose a printer profile and preview the change.");
     $("cfsMaterialHistory").textContent = (data.history || []).filter(x => x.slot === slot).slice(-3).reverse().map(x => `${fmtTs(x.at)} · ${x.status}: ${x.message || ""}`).join(" | ");
-  } catch (err) { if (active()) status.textContent = err.message; }
-  if (!active()) return;
-  $("cfsMaterialSaveProfile").onclick = async () => {
-    const filamentId = findSpool(spoolId)?.filament?.id;
-    if (!filamentId || !profile.value) { status.textContent = "Filament or profile unavailable."; return; }
-    const selectedProfile = profile.value;
-    try { await postJson("/api/ui/cfs-materials/preference", { slot, spool_id: spoolId, filament_id: filamentId, profile_id: selectedProfile }); if (active() && profile.value === selectedProfile) status.textContent = "Profile saved for this filament."; }
-    catch (err) { if (active() && profile.value === selectedProfile) status.textContent = err.message; }
-  };
-  $("cfsMaterialPreviewButton").onclick = async () => {
-    token = null; apply.hidden = true; status.textContent = "Checking printer and spool…";
-    const currentRevision = ++revision;
-    try {
-      const result = (await postJson("/api/ui/cfs-materials/preview", { slot, spool_id: spoolId, profile_id: profile.value })).result;
-      if (!active() || revision !== currentRevision) return;
-      token = result.token;
-      preview.textContent = "";
-      for (const [label, value] of [["Current", result.current], ["New", result.desired]]) {
-        const color = value.color?.replace(/^#0([0-9a-f]{6})$/i, "#$1") || "";
-        const swatch = el("span", { class: "spool-mini-swatch", style: { background: normalizeColor(color, "transparent") } });
-        preview.appendChild(el("div", { class: "cfs-preview-row" }, [el("strong", { text: label }), swatch,
-          el("span", { text: `${value.vendor || "—"} · ${value.name || "—"} · ${value.type || "—"} · ${color || "—"} · ${value.minTemp}–${value.maxTemp} °C · PA ${value.pressure}` })]));
-      }
-      status.textContent = result.matches ? "Already matches; no printer change needed." : "Review the change before applying.";
-      apply.hidden = result.matches;
-    } catch (err) { if (active() && revision === currentRevision) status.textContent = err.message; }
-  };
-  apply.onclick = async () => {
-    if (!token) return;
-    const selected = token; token = null; apply.hidden = true; status.textContent = "Applying and checking readback…";
-    try { const result = (await postJson("/api/ui/cfs-materials/apply", { token: selected })).result; if (active()) status.textContent = result.message; }
-    catch (err) { if (active()) status.textContent = err.message; }
-  };
+    save.onclick = async () => {
+      if (!active() || busy || !profile.value) return;
+      const selectedProfile = profile.value;
+      busy = true; updateControls(); status.textContent = "Saving profile preference…";
+      try {
+        await postJson("/api/ui/cfs-materials/preference", { slot, spool_id: spoolId, filament_id: filamentId, profile_id: selectedProfile });
+        if (active()) status.textContent = "Profile preference saved. No printer change was made.";
+      } catch (err) { if (active()) status.textContent = `Could not save profile: ${err.message}`; }
+      finally { if (active()) { busy = false; updateControls(); } }
+    };
+    previewButton.onclick = async () => {
+      if (!active() || busy || !profile.value) return;
+      clearPreview(); busy = true; updateControls(); status.textContent = "Checking printer and spool…";
+      const currentRevision = ++revision, started = Date.now();
+      try {
+        const result = (await postJson("/api/ui/cfs-materials/preview", { slot, spool_id: spoolId, profile_id: profile.value })).result;
+        if (!active() || revision !== currentRevision) return;
+        deadline = started + 60000;
+        if (!result.matches && (typeof result.token !== "string" || !result.token || Date.now() >= deadline)) {
+          clearPreview(); status.textContent = "Preview expired or unavailable. Preview again."; return;
+        }
+        preview.textContent = "";
+        for (const [label, value] of [["Current", result.current], ["New", result.desired]]) {
+          const color = value.color?.replace(/^#0([0-9a-f]{6})$/i, "#$1") || "";
+          const swatch = el("span", { class: "spool-mini-swatch", style: { background: normalizeColor(color, "transparent") } });
+          preview.appendChild(el("div", { class: "cfs-preview-row" }, [el("strong", { text: label }), swatch,
+            el("span", { text: `${value.vendor || "—"} · ${value.name || "—"} · ${value.type || "—"} · ${color || "—"} · ${value.minTemp}–${value.maxTemp} °C · PA ${value.pressure}` })]));
+        }
+        status.textContent = result.matches ? "Already matches; no printer change needed." : "Review the change before applying.";
+        if (!result.matches) {
+          token = result.token; apply.hidden = false;
+          expiryTimer = setTimeout(() => { if (active() && revision === currentRevision) { clearPreview(); status.textContent = "Preview expired. Preview again."; } }, Math.max(0, deadline - Date.now()));
+        }
+      } catch (err) { if (active() && revision === currentRevision) { clearPreview(); status.textContent = `Could not preview: ${err.message}`; } }
+      finally { if (active()) { busy = false; updateControls(); } }
+    };
+    apply.onclick = async () => {
+      if (!active() || busy || !token) return;
+      if (Date.now() >= deadline) { clearPreview(); status.textContent = "Preview expired. Preview again."; return; }
+      const selected = token; clearPreview(); busy = true; updateControls(); status.textContent = "Applying and checking readback…";
+      try { const result = (await postJson("/api/ui/cfs-materials/apply", { token: selected })).result; if (active()) status.textContent = result.message; }
+      catch (err) { if (active()) status.textContent = `Could not confirm printer change: ${err.message}`; }
+      finally { if (active()) { busy = false; updateControls(); } }
+    };
+  } catch (err) { if (active()) status.textContent = `Could not load editor: ${err.message}`; }
+  finally { if (active()) { busy = false; updateControls(); } }
 }
-
 
 /* ---------- modals: spool bookkeeping ---------- */
 
