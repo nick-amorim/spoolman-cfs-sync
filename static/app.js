@@ -22,7 +22,9 @@ const $ = (id) => document.getElementById(id);
 const DEBUG_MODE_KEY = "spoolmanCfsSyncDebugMode";
 
 let latestState = null;
+let stateAvailable = false;
 let latestAuditPayload = { audits: [], legacy_records: [] };
+let auditLoadError = false;
 let spoolmanSpools = [];
 let spoolmanSpoolsLoadingPromise = null;
 let spoolmanSpoolsLoadedAt = 0;
@@ -36,6 +38,12 @@ let spoolSlotId = null;
 let spoolPrevPaused = null;
 
 let settingsModalOpen = false;
+let settingsBaseline = null;
+let settingsInitialValues = null;
+let settingsStale = false;
+let settingsBusy = false;
+let settingsGeneration = 0;
+let lastHistoryState = null;
 
 /* ---------- helpers ---------- */
 
@@ -141,14 +149,14 @@ function connectedBoxesFor(slots) {
   return boxes;
 }
 function slotMeta(state, slots, sid) {
-  const remote = (slots && slots[sid]) ? slots[sid] : {};
+  const remote = reportedSlot(state, sid) || {};
   const local  = (state.slots && state.slots[sid]) ? state.slots[sid] : {};
   return {
     present: remote.present ?? local.present ?? true,
     material: String((remote.material ?? local.material) || "").toUpperCase(),
     color: normalizeColor(remote.color ?? remote.color_hex ?? local.color ?? local.color_hex, "#3f3f46"),
     name: String((remote.name ?? local.name) || ""),
-    vendor: String((remote.vendor ?? local.manufacturer) || ""),
+    vendor: String((remote.vendor ?? remote.manufacturer ?? local.manufacturer ?? local.vendor) || ""),
     remaining_g: local.remaining_g ?? null,
     spool_remaining_g: local.spool_remaining_g ?? null,
     spool_used_g: local.spool_used_g ?? null,
@@ -264,120 +272,197 @@ function cfsSubText(meta) {
   return bits.join(" · ");
 }
 
+let selectedSlot = null;
+let selectionChosen = false;
+let reelSequence = 0;
+
+function reportedSlot(state, sid) {
+  if (state.cfs_connected !== true || state.cfs_slots?._boxes?.[sid[0]]?.connected === false) return null;
+  return state.cfs_slots?.[sid] || null;
+}
+
+// Only compare reported, connected printer values with a loaded Spoolman record.
+function reportedActiveSlot(state) {
+  const sid = state.cfs_active_slot;
+  if (!sid || state.cfs_connected !== true || state.cfs_slots?._boxes?.[sid[0]]?.connected === false) return null;
+  return sid;
+}
+
+function slotComparison(state, sid, spool, mapped) {
+  const actual = reportedSlot(state, sid);
+  if (!actual || typeof actual.present !== "boolean") return {label: "Printer unknown", kind: "unknown"};
+  if (actual.present === false) return {label: mapped ? "Slot empty · mapped" : "Empty", kind: "empty"};
+  if (!mapped) return {label: "Unmapped", kind: "unknown"};
+  if (!spool) return {label: "Spool unavailable", kind: "unknown"};
+  const printerColor = normalizeColor(actual.color, ""), inventoryColor = spoolColor(spool, "");
+  const printerMaterial = String(actual.material || "").trim().toUpperCase();
+  const inventoryMaterial = spoolMaterial(spool);
+  if (!printerColor || !inventoryColor || !printerMaterial || inventoryMaterial === "—") return {label: "Comparison unavailable", kind: "unknown"};
+  const colorDiff = printerColor !== inventoryColor, materialDiff = printerMaterial !== inventoryMaterial;
+  if (colorDiff && materialDiff) return {label: "Material and color differ", kind: "diff"};
+  if (colorDiff) return {label: "Color differs", kind: "diff"};
+  if (materialDiff) return {label: "Material differs", kind: "diff"};
+  return {label: "Matches", kind: "match"};
+}
+
+function makeReel(color, empty) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 240 240");
+  svg.setAttribute("class", "reel" ); svg.setAttribute("aria-hidden", "true");
+  const add = (tag, attrs) => { const n = document.createElementNS(ns, tag); for (const [k,v] of Object.entries(attrs)) n.setAttribute(k, String(v)); svg.appendChild(n); return n; };
+  const id = `reel-shine-${++reelSequence}`;
+  const gradient = add("radialGradient", {id, cx:"35%", cy:"23%", r:"85%"});
+  for (const [offset, opacity] of [["0%",0.32], ["48%",0.08], ["100%",0]]) {
+    const stop = document.createElementNS(ns, "stop"); stop.setAttribute("offset",offset); stop.setAttribute("stop-color","#fff"); stop.setAttribute("stop-opacity",opacity); gradient.appendChild(stop);
+  }
+  if (empty) {
+    add("circle", {cx:120, cy:120, r:108, class:"reel-empty"});
+    add("circle", {cx:120, cy:120, r:102, class:"reel-empty"});
+    add("circle", {cx:120, cy:120, r:38, class:"reel-empty"});
+    add("circle", {cx:120, cy:120, r:32, class:"reel-empty"});
+    for (let angle=0; angle<360; angle+=60) add("path", {d:"M120 82 L120 15", transform:`rotate(${angle + 30} 120 120)`, class:"reel-empty-spoke"});
+    return svg;
+  }
+  add("circle", {cx:120, cy:120, r:108, fill:"#191c21", stroke:"#858a92", "stroke-width":2});
+  add("circle", {cx:120, cy:120, r:104, fill:"none", stroke:"#d5d9de", "stroke-opacity":0.22, "stroke-width":2});
+  add("circle", {cx:120, cy:120, r:99, fill:color || "#515862"});
+  add("circle", {cx:120, cy:120, r:99, fill:`url(#${id})`});
+  for (let r=43; r<99; r+=3) {
+    add("circle", {cx:120, cy:120, r, fill:"none", stroke:"#000", "stroke-opacity":0.32, "stroke-width":1.4});
+    add("circle", {cx:120, cy:120, r:r+1, fill:"none", stroke:"#fff", "stroke-opacity":0.17, "stroke-width":0.7});
+  }
+  for (let angle=0; angle<360; angle+=60) {
+    add("path", {d:"M114 86 L111 20 Q120 16 129 20 L126 86 Z", transform:`rotate(${angle + 30} 120 120)`, fill:"#262a30", stroke:"#111318", "stroke-width":2});
+    add("path", {d:"M116 74 L113 23", transform:`rotate(${angle + 30} 120 120)`, fill:"none", stroke:"#9ba1aa", "stroke-opacity":0.36, "stroke-width":1.5});
+  }
+  add("circle", {cx:120, cy:120, r:38, fill:"#252a30", stroke:"#868c95", "stroke-width":2});
+  add("circle", {cx:120, cy:120, r:33, fill:"none", stroke:"#c8cdd4", "stroke-opacity":0.3, "stroke-width":2});
+  add("circle", {cx:120, cy:120, r:30, fill:"#0b0e13", stroke:"#090a0c", "stroke-width":2});
+  add("path", {d:"M96 108 A27 27 0 0 1 139 101", fill:"none", stroke:"#aeb7c3", "stroke-opacity":0.28, "stroke-width":2});
+  add("path", {d:"M30 95 A94 94 0 0 1 210 95", fill:"none", stroke:"#fff", "stroke-opacity":0.16, "stroke-width":2});
+  return svg;
+}
+
+function statusIcon(kind) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("class", "status-icon"); svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", kind === "diff" ? "M12 3 2 21h20L12 3Zm0 6v5m0 3v1" : "m4 12 5 5L20 6");
+  path.setAttribute("fill", "none"); path.setAttribute("stroke", "currentColor"); path.setAttribute("stroke-width", "2");
+  path.setAttribute("stroke-linecap", "round"); path.setAttribute("stroke-linejoin", "round"); svg.appendChild(path); return svg;
+}
+
+function printerIcon() {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("class", "status-icon"); svg.setAttribute("aria-hidden", "true");
+  path.setAttribute("d", "M6 8V3h12v5M6 17H4V9h16v8h-2M6 14h12v7H6zM17 11h1");
+  path.setAttribute("fill", "none"); path.setAttribute("stroke", "currentColor"); path.setAttribute("stroke-width", "1.8"); svg.appendChild(path); return svg;
+}
+
 function buildSlotCard(state, slots, sid) {
-  const cfg = state.spoolman_config || {};
-  const mappings = cfg.slot_mappings || {};
-  const mapped = mappings[sid];
-  const spool = findSpool(mapped);
-  const meta = slotMeta(state, slots, sid);
-  const swatch = el("div", { class: "slot-swatch" + (!spool ? " absent" : "") });
-  if (spool) swatch.style.background = spoolColor(spool);
-
-  const main = el("div", { class: "slot-main" });
-  const idRow = el("div", { class: "slot-id-row" }, [
-    el("span", { class: "slot-id", text: sid }),
-    el("span", { class: mapped ? "chip chip-ok" : "chip chip-muted", text: mapped ? "mapped" : "unmapped" }),
-  ]);
-  const actualCfs = state.cfs_connected === true ? state.cfs_slots?.[sid] : null;
-  if (spool && actualCfs?.present === true && normalizeColor(actualCfs.color, "") && spoolColor(spool, "") && actualCfs.material && spoolMaterial(spool) !== "—") {
-    const same = normalizeColor(actualCfs.color, "") === spoolColor(spool, "") && String(actualCfs.material).toUpperCase() === spoolMaterial(spool);
-    idRow.appendChild(el("span", { class: same ? "chip chip-ok" : "chip chip-muted", text: same ? "CFS matches" : "CFS differs" }));
-  }
-  main.appendChild(idRow);
-
-  if (spool) {
-    main.appendChild(el("div", { class: "slot-name", text: spoolDisplayName(spool) }));
-  } else if (mapped) {
-    main.appendChild(el("div", { class: "slot-name", text: "Loading Spoolman spool" }));
-  } else {
-    main.appendChild(el("div", { class: "slot-name", text: "No Spoolman spool" }));
-  }
-
-  const subBits = ["Spoolman"];
-  if (spool) {
-    const mat = spoolMaterial(spool);
-    const color = spoolColor(spool);
-    if (mat && mat !== "—") subBits.push(mat);
-    if (color) subBits.push(color);
-  }
-  main.appendChild(el("div", { class: "slot-sub", text: subBits.join(" · ") }));
-
-  const mapping = el("div", { class: "slot-mapping" });
-  if (mapped) {
-    mapping.appendChild(el("span", { class: "spool-tag", text: `#${mapped}` }));
-    const cfsSwatchClass = "spool-mini-swatch" + (meta.present === false ? " absent" : "");
-    const cfsSwatch = el("span", { class: cfsSwatchClass });
-    if (meta.present !== false && meta.color) cfsSwatch.style.background = meta.color;
-    mapping.appendChild(cfsSwatch);
-    if (meta.present === false) {
-      mapping.appendChild(el("span", { class: "slot-mapping-text", text: "CFS empty slot" }));
-    } else {
-      mapping.appendChild(el("span", { class: "slot-mapping-text", text: cfsSubText(meta) }));
-    }
-  } else {
-    mapping.appendChild(el("span", { class: "spool-unmapped", text: "No spool mapped" }));
-  }
-  main.appendChild(mapping);
-
-  const spoolmanRem = spoolRemainingWeight(spool);
-  const remBox = el("div", { class: "slot-remaining" });
-  if (spool) {
-    remBox.appendChild(el("div", { class: "slot-remaining-value", text: spoolWeightText(spool) }));
-    remBox.appendChild(el("div", { class: "slot-remaining-source", text: "Spoolman" }));
-    remBox.title = "Spoolman remaining / initial weight";
-    const r = Number(spoolmanRem);
-    if (Number.isFinite(r)) {
-      if (r <= 50) remBox.classList.add("crit");
-      else if (r <= 150) remBox.classList.add("low");
-    }
-  } else {
-    remBox.textContent = "Not mapped";
-    remBox.style.color = "var(--text-mute)";
-  }
-
-  const actions = el("div", { class: "slot-actions" });
-  const mapBtn = el("button", {
-    class: "btn btn-secondary btn-mini",
-    attrs: { type: "button" },
-    text: mapped ? "Change spool" : "Map spool",
-    on: { click: (ev) => { ev.stopPropagation(); openSpoolmanPicker(sid); } },
-  });
-  actions.appendChild(mapBtn);
-  if (mapped) {
-    const clearBtn = el("button", {
-      class: "btn btn-danger btn-mini",
-      attrs: { type: "button" },
-      text: "Unmap",
-      on: { click: async (ev) => {
-        ev.stopPropagation();
-        await postJson("/api/ui/spoolman/mapping", { slot: sid, spool_id: null });
-        await tick();
-      } },
-    });
-    actions.appendChild(clearBtn);
-    actions.appendChild(el("button", { class: "btn btn-secondary btn-mini", text: "Configure CFS", attrs: { type: "button" }, on: { click: (ev) => { ev.stopPropagation(); openCfsMaterial(sid, Number(mapped)); } } }));
-  }
-  const bookBtn = el("button", {
-    class: "btn btn-ghost btn-mini",
-    attrs: { type: "button" },
-    text: "Weight",
-    title: "Set local weight reference (does not affect Spoolman or printer)",
-    on: { click: (ev) => { ev.stopPropagation(); openSpoolModal(sid, meta); } },
-  });
-  actions.appendChild(bookBtn);
-
-  const card = el("div", { class: "slot-card" }, [swatch, main, remBox, actions]);
+  const mapped = (state.spoolman_config?.slot_mappings || {})[sid];
+  const spool = findSpool(mapped), comparison = slotComparison(state, sid, spool, mapped);
+  const actual = reportedSlot(state, sid);
+  const empty = actual?.present === false;
+  const color = spool ? spoolColor(spool, "") : (!mapped && actual?.present === true ? normalizeColor(actual.color, "") : "");
+  const card = el("button", {class: "bay" + (sid === selectedSlot ? " is-selected" : ""), attrs: {type:"button", "aria-pressed": String(sid === selectedSlot)}, on: {click: () => { selectedSlot = sid; selectionChosen = true; render(latestState); const detail = $("slotDetail"); detail?.focus({preventScroll:true}); detail?.scrollIntoView({block:"nearest"}); }} });
   card.dataset.slot = sid;
+  card.appendChild(el("span", {class:"bay-id", text:sid}));
+  if (reportedActiveSlot(state) === sid) card.appendChild(el("span", {class:"bay-active", text:"Active"}));
+  const reel = makeReel(color, empty || !color);
+  if (!empty && !color) reel.classList.add("reel-unknown");
+  card.appendChild(reel);
+  if (empty && !mapped) card.appendChild(el("span", {class:"bay-empty", text:"Empty"}));
+  else {
+    const facts = el("span", {class:"bay-facts"});
+    for (const [label, value] of [["Material", spool ? spoolMaterial(spool) : (actual?.present === true ? actual.material || "—" : "—")], ["Spool ID", mapped ? `#${mapped}` : "—"], ["Remaining", spoolRemainingWeight(spool) != null ? fmtG(spoolRemainingWeight(spool)) : "—"]]) {
+      facts.appendChild(el("span", {class:"bay-fact"}, [el("span", {text:label}), el("strong", {text:value})]));
+    }
+    if (spool && spoolRemainingWeight(spool) != null && spoolRemainingWeight(spool) <= 150) facts.classList.add("low-weight");
+    const info = el("span", {class:"bay-info"}, [facts]);
+    const badge = el("span", {class:`bay-status ${comparison.kind}`});
+    if (comparison.kind === "match" || comparison.kind === "diff") badge.appendChild(statusIcon(comparison.kind));
+    badge.appendChild(el("span", {text:comparison.label})); info.appendChild(badge);
+    card.appendChild(info);
+  }
   return card;
 }
 
+function sourceDescription(name, material, color) {
+  const label = String(name || "").trim();
+  const kind = String(material || "").trim();
+  const upper = label.toUpperCase(), needle = kind.toUpperCase();
+  let present = false;
+  if (needle && needle !== "—") {
+    let pos = upper.indexOf(needle);
+    while (pos !== -1) {
+      const before = pos === 0 || !/[A-Z0-9-]/.test(upper[pos - 1]);
+      const end = pos + needle.length;
+      const after = end === upper.length || !/[A-Z0-9-]/.test(upper[end]);
+      if (before && after) { present = true; break; }
+      pos = upper.indexOf(needle, pos + 1);
+    }
+  }
+  return [label, present || kind === "—" ? "" : kind, color].filter(Boolean).join(" · ");
+}
+
+function printerVendorDetails(state, sid) {
+  const actual = reportedSlot(state, sid);
+  const reported = actual?.vendor || actual?.manufacturer || "";
+  const local = state.slots?.[sid]?.manufacturer || state.slots?.[sid]?.vendor || "";
+  return {reported, localReference: reported ? "" : local};
+}
+
+function renderSlotDetail(state, slots) {
+  const detail = $("slotDetail"); if (!detail || !selectedSlot) return;
+  const sid = selectedSlot, mapped = (state.spoolman_config?.slot_mappings || {})[sid], spool = findSpool(mapped);
+  const actual = reportedSlot(state, sid);
+  const comparison = slotComparison(state, sid, spool, mapped), meta = slotMeta(state, slots, sid);
+  const vendor = printerVendorDetails(state, sid);
+  detail.innerHTML = ""; detail.tabIndex = -1;
+  const sources = el("div", {class:"detail-sources"}, [el("strong", {class:`detail-status ${comparison.kind}`, text:comparison.label})]);
+  for (const [label, color, text] of [
+    ["Spoolman", spool ? spoolColor(spool, "") : "", spool ? sourceDescription(spoolDisplayName(spool), spoolMaterial(spool), spoolColor(spool, "") || "color unknown") : mapped ? `Spool #${mapped} unavailable` : "No spool mapped"],
+    ["Printer (reported)", actual?.color, actual?.present === false ? "Empty" : actual?.present === true ? sourceDescription([vendor.reported, actual.name].filter(Boolean).join(" "), actual.material, actual.color) || "Details unavailable" : "Unavailable"]
+  ]) {
+    const swatch = el("span", {class:"detail-swatch"}); if (normalizeColor(color, "")) swatch.style.background = normalizeColor(color, "");
+    sources.appendChild(el("div", {class:"detail-source"}, [swatch, el("span", {class:"detail-source-label", text:label}), el("strong", {text})]));
+  }
+  if (vendor.localReference) sources.appendChild(el("div", {class:"detail-source-label", text:`Local manufacturer reference: ${vendor.localReference}`}));
+  const facts = el("div", {class:"detail-facts"});
+  for (const [label, value] of [["Material", spool ? spoolMaterial(spool) : "—"], ["Spool ID", mapped ? "#" + mapped : "—"], ["Remaining", spool ? spoolWeightText(spool) : "—"]]) {
+    facts.appendChild(el("div", {class:"detail-fact"}, [el("span", {text:label}), el("strong", {text:value})]));
+  }
+  const actions = el("div", {class:"detail-actions"});
+  if (mapped) actions.appendChild(el("button", {class:"btn detail-primary", attrs:{type:"button", "data-action":"configure"}, on:{click:()=>openCfsMaterial(sid, Number(mapped), true)}}, [printerIcon(), el("span", {text:"Preview printer change"})]));
+  actions.appendChild(el("button", {class:mapped ? "btn btn-secondary" : "btn", text:mapped ? "Change spool" : "Map spool", attrs:{type:"button", "data-action":"map"}, on:{click:()=>openSpoolmanPicker(sid)}}));
+  if (mapped) actions.appendChild(el("button", {class:"btn btn-secondary", text:"Unmap", attrs:{type:"button", "data-action":"unmap"}, on:{click:async()=>{await postJson("/api/ui/spoolman/mapping", {slot:sid, spool_id:null}); await tick();}}}));
+  actions.appendChild(el("button", {class:"btn btn-ghost", text:"Local weight", attrs:{type:"button", "data-action":"weight"}, on:{click:()=>openSpoolModal(sid, meta)}}));
+  detail.appendChild(el("div", {class:"detail-id", text:sid})); detail.appendChild(sources); detail.appendChild(facts); detail.appendChild(actions);
+}
+
+function renderLatestPrint() {
+  const node = $("latestPrint"); if (!node) return;
+  node.innerHTML = "";
+  const audits = Array.isArray(latestAuditPayload.audits) ? latestAuditPayload.audits : [];
+  const audit = audits.find(a => a.completed_at);
+  node.appendChild(el("strong", {text:"Last print"}));
+  if (!audit) { node.appendChild(el("span", {text:auditLoadError ? "Print audit unavailable" : "No completed print audit"})); return; }
+  node.appendChild(el("span", {text:audit.filename || "(unnamed print)"}));
+  node.appendChild(el("span", {text:`Result: ${auditVerdictKind(audit.verdict).label}`}));
+  node.appendChild(el("span", {text:fmtDateTime(audit.completed_at)}));
+  node.appendChild(el("button", {class:"btn btn-secondary btn-mini", text:"View audit", attrs:{type:"button"}, on:{click:()=>openAuditModal(audit.audit_id)}}));
+}
+
 let cfsEditorGeneration = 0;
+let invalidateCfsPreview = null;
 /* Printer metadata is applied only after a fresh, single-use preview. */
-async function openCfsMaterial(slot, spoolId) {
+async function openCfsMaterial(slot, spoolId, requestPreview = false) {
   const modal = $("cfsMaterialModal"), profile = $("cfsMaterialProfile");
   const status = $("cfsMaterialStatus"), preview = $("cfsMaterialPreview"), apply = $("cfsMaterialApply");
   const save = $("cfsMaterialSaveProfile"), previewButton = $("cfsMaterialPreviewButton");
-  let token = null, revision = 0, busy = true, ready = false, expiryTimer = null, deadline = 0;
+  let token = null, revision = 0, busy = true, previewInFlight = false, ready = false, previewAvailable = false, expiryTimer = null, deadline = 0;
   const generation = ++cfsEditorGeneration;
   const active = () => generation === cfsEditorGeneration && !modal.hidden;
   const updateControls = () => {
@@ -398,7 +483,13 @@ async function openCfsMaterial(slot, spoolId) {
   $("cfsMaterialSub").textContent = `Mapped spool #${spoolId}`;
   status.textContent = "Loading spool and printer material library…";
   clearPreview(); updateControls();
-  const close = () => { clearPreview(); modal.hidden = true; cfsEditorGeneration++; };
+  invalidateCfsPreview = () => {
+    if (!active()) return;
+    revision++;
+    clearPreview();
+    if (!busy || previewInFlight) status.textContent = "Dashboard state unavailable. Preview again after reconnection.";
+  };
+  const close = () => { clearPreview(); modal.hidden = true; cfsEditorGeneration++; invalidateCfsPreview = null; };
   $("cfsMaterialClose").onclick = close; $("cfsMaterialBackdrop").onclick = close;
   profile.onchange = () => { revision++; clearPreview(); status.textContent = "Profile changed; preview before applying."; };
   try {
@@ -422,6 +513,7 @@ async function openCfsMaterial(slot, spoolId) {
     profile.value = matching.some(p => p.rfid === saved) ? saved : (generic.length === 1 ? generic[0].rfid : "");
     if (!profile.value && matching.length) profile.selectedIndex = -1;
     ready = matching.length > 0;
+    previewAvailable = !data.reason;
     status.textContent = data.reason || (!matching.length ? "No compatible printer profile found." : !latestState?.printer_config?.cfs_material_writes ? "Enable CFS material changes in Settings before applying." : "Choose a printer profile and preview the change.");
     $("cfsMaterialHistory").textContent = (data.history || []).filter(x => x.slot === slot).slice(-3).reverse().map(x => `${fmtTs(x.at)} · ${x.status}: ${x.message || ""}`).join(" | ");
     save.onclick = async () => {
@@ -436,7 +528,8 @@ async function openCfsMaterial(slot, spoolId) {
     };
     previewButton.onclick = async () => {
       if (!active() || busy || !profile.value) return;
-      clearPreview(); busy = true; updateControls(); status.textContent = "Checking printer and spool…";
+      if (!stateAvailable) { clearPreview(); status.textContent = "Dashboard state unavailable. Wait for reconnection before previewing."; return; }
+      clearPreview(); busy = true; previewInFlight = true; updateControls(); status.textContent = "Checking printer and spool…";
       const currentRevision = ++revision, started = Date.now();
       try {
         const result = (await postJson("/api/ui/cfs-materials/preview", { slot, spool_id: spoolId, profile_id: profile.value })).result;
@@ -458,10 +551,11 @@ async function openCfsMaterial(slot, spoolId) {
           expiryTimer = setTimeout(() => { if (active() && revision === currentRevision) { clearPreview(); status.textContent = "Preview expired. Preview again."; } }, Math.max(0, deadline - Date.now()));
         }
       } catch (err) { if (active() && revision === currentRevision) { clearPreview(); status.textContent = `Could not preview: ${err.message}`; } }
-      finally { if (active()) { busy = false; updateControls(); } }
+      finally { if (active()) { busy = false; previewInFlight = false; updateControls(); } }
     };
     apply.onclick = async () => {
       if (!active() || busy || !token) return;
+      if (!stateAvailable) { clearPreview(); status.textContent = "Dashboard state unavailable. Preview again after reconnection."; return; }
       if (Date.now() >= deadline) { clearPreview(); status.textContent = "Preview expired. Preview again."; return; }
       const selected = token; clearPreview(); busy = true; updateControls(); status.textContent = "Applying and checking readback…";
       try { const result = (await postJson("/api/ui/cfs-materials/apply", { token: selected })).result; if (active()) status.textContent = result.message; }
@@ -470,6 +564,7 @@ async function openCfsMaterial(slot, spoolId) {
     };
   } catch (err) { if (active()) status.textContent = `Could not load editor: ${err.message}`; }
   finally { if (active()) { busy = false; updateControls(); } }
+  if (active() && requestPreview && stateAvailable && previewAvailable && latestState?.printer_config?.cfs_material_writes === true && !latestState?.job_track_name && ready && profile.value && previewButton.onclick) await previewButton.onclick();
 }
 
 /* ---------- modals: spool bookkeeping ---------- */
@@ -594,32 +689,76 @@ function renderSpoolmanPickerList() {
 
 /* ---------- modals: settings drawer ---------- */
 
-function openSettingsModal() {
-  settingsModalOpen = true;
-  const modal = $("settingsModal");
-  const cfg  = (latestState && latestState.printer_config) || {};
-  const scfg = (latestState && latestState.spoolman_config) || {};
-  $("settingsMoonrakerUrl").value      = cfg.moonraker_url || "";
-  $("settingsPollInterval").value      = cfg.poll_interval_sec ?? 5;
-  $("settingsFilamentDiameter").value  = cfg.filament_diameter_mm ?? 1.75;
-  $("settingsCfsAutosync").checked     = cfg.cfs_autosync === true;
+function settingsConfigKey(state) {
+  const p = state?.printer_config, s = state?.spoolman_config;
+  if (!p || !s || typeof p !== "object" || typeof s !== "object" || Array.isArray(p) || Array.isArray(s)
+      || typeof p.moonraker_url !== "string" || typeof s.url !== "string"
+      || !Number.isFinite(p.poll_interval_sec) || !Number.isFinite(p.filament_diameter_mm)
+      || typeof p.cfs_autosync !== "boolean" || typeof p.cfs_material_writes !== "boolean"
+      || typeof s.enabled !== "boolean" || typeof s.dry_run !== "boolean" || typeof s.auto_fix !== "boolean"
+      || !["live", "post_print"].includes(s.sync_mode) || !Number.isFinite(s.live_min_delta_mm)) return null;
+  return JSON.stringify([p.moonraker_url, p.poll_interval_sec, p.filament_diameter_mm, p.cfs_autosync, p.cfs_material_writes,
+    s.url, s.enabled, s.dry_run, s.auto_fix, s.sync_mode, s.live_min_delta_mm]);
+}
+function settingsFormKey() {
+  return JSON.stringify([$("settingsMoonrakerUrl").value, $("settingsPollInterval").value, $("settingsFilamentDiameter").value,
+    $("settingsCfsAutosync").checked, $("settingsCfsMaterialWrites").checked, $("settingsSpoolmanUrl").value,
+    $("settingsSpoolmanEnabled").checked, $("settingsSpoolmanDryRun").checked, $("settingsSpoolmanAutoFix").checked,
+    $("settingsSpoolmanMode").value, $("settingsSpoolmanLiveDelta").value, $("settingsDebugMode").checked]);
+}
+function populateSettings(state) {
+  const cfg = state.printer_config, scfg = state.spoolman_config;
+  $("settingsMoonrakerUrl").value = cfg.moonraker_url || "";
+  $("settingsPollInterval").value = cfg.poll_interval_sec ?? 5;
+  $("settingsFilamentDiameter").value = cfg.filament_diameter_mm ?? 1.75;
+  $("settingsCfsAutosync").checked = cfg.cfs_autosync === true;
   $("settingsCfsMaterialWrites").checked = cfg.cfs_material_writes === true;
-  $("settingsDebugMode").checked       = isDebugMode();
-
-  $("settingsSpoolmanUrl").value        = scfg.url || "";
-  $("settingsSpoolmanEnabled").checked  = scfg.enabled === true;
-  $("settingsSpoolmanDryRun").checked   = scfg.dry_run !== false;
-  $("settingsSpoolmanAutoFix").checked  = scfg.auto_fix === true;
-  $("settingsSpoolmanMode").value       = scfg.sync_mode === "live" ? "live" : "post_print";
-  $("settingsSpoolmanLiveDelta").value  = scfg.live_min_delta_mm || 100;
-
-  applyDebugVisibility();
-  $("settingsStatus").textContent = "";
-  $("settingsSpoolmanTestStatus").textContent = "";
-  modal.hidden = false;
+  $("settingsDebugMode").checked = isDebugMode();
+  $("settingsSpoolmanUrl").value = scfg.url || "";
+  $("settingsSpoolmanEnabled").checked = scfg.enabled === true;
+  $("settingsSpoolmanDryRun").checked = scfg.dry_run !== false;
+  $("settingsSpoolmanAutoFix").checked = scfg.auto_fix === true;
+  $("settingsSpoolmanMode").value = scfg.sync_mode === "live" ? "live" : "post_print";
+  $("settingsSpoolmanLiveDelta").value = scfg.live_min_delta_mm || 100;
+  settingsBaseline = settingsConfigKey(state); settingsStale = false;
+  settingsInitialValues = settingsFormKey(); applyDebugVisibility();
+}
+function settingsCanSubmit() {
+  return stateAvailable && !settingsBusy && settingsBaseline !== null && !settingsStale && settingsConfigKey(latestState) === settingsBaseline;
+}
+function syncOpenSettings() {
+  if (!settingsModalOpen) return;
+  if (settingsBusy) {
+    $("settingsSave").disabled = true; $("settingsSpoolmanTest").disabled = true; $("settingsReload").hidden = true;
+    for (const id of ["settingsMoonrakerUrl", "settingsPollInterval", "settingsFilamentDiameter", "settingsCfsAutosync", "settingsCfsMaterialWrites", "settingsSpoolmanUrl", "settingsSpoolmanEnabled", "settingsSpoolmanDryRun", "settingsSpoolmanAutoFix", "settingsSpoolmanMode", "settingsSpoolmanLiveDelta", "settingsDebugMode"]) $(id).disabled = true;
+    return;
+  }
+  $("settingsDebugMode").disabled = false;
+  const key = stateAvailable ? settingsConfigKey(latestState) : null;
+  if (key && settingsBaseline === null) populateSettings(latestState);
+  else if (key && key !== settingsBaseline) {
+    if (settingsFormKey() === settingsInitialValues) populateSettings(latestState);
+    else settingsStale = true;
+  }
+  const allowed = settingsCanSubmit();
+  for (const id of ["settingsMoonrakerUrl", "settingsPollInterval", "settingsFilamentDiameter", "settingsCfsAutosync", "settingsCfsMaterialWrites", "settingsSpoolmanUrl", "settingsSpoolmanEnabled", "settingsSpoolmanDryRun", "settingsSpoolmanAutoFix", "settingsSpoolmanMode", "settingsSpoolmanLiveDelta"]) $(id).disabled = settingsBaseline === null;
+  $("settingsSave").disabled = !allowed; $("settingsSpoolmanTest").disabled = !allowed;
+  $("settingsReload").hidden = !settingsStale || !key;
+  if (!key) $("settingsStatus").textContent = "Settings unavailable until the dashboard reconnects.";
+  else if (settingsStale) $("settingsStatus").textContent = "Settings changed while this form was open. Reload to avoid overwriting them.";
+  else if (allowed && /Settings unavailable|Settings changed while/.test($("settingsStatus").textContent)) $("settingsStatus").textContent = "";
+}
+function openSettingsModal() {
+  if (settingsBusy) return;
+  settingsModalOpen = true; settingsGeneration++;
+  settingsBaseline = null; settingsInitialValues = null; settingsStale = false;
+  $("settingsStatus").textContent = ""; $("settingsSpoolmanTestStatus").textContent = "";
+  $("settingsModal").hidden = false;
+  syncOpenSettings();
 }
 function closeSettingsModal() {
-  settingsModalOpen = false;
+  if (settingsBusy) { $("settingsStatus").textContent = "Wait for the settings request to finish."; return; }
+  settingsModalOpen = false; settingsGeneration++;
   const modal = $("settingsModal");
   if (modal) modal.hidden = true;
 }
@@ -679,38 +818,57 @@ async function applyAppUpdate() {
 }
 
 function initSettings() {
-  $("settingsOpen").onclick   = openSettingsModal;
   $("settingsDebugMode").addEventListener("change", applyDebugVisibility);
+  $("settingsReload").onclick = () => { if (stateAvailable && settingsConfigKey(latestState)) { populateSettings(latestState); syncOpenSettings(); $("settingsStatus").textContent = "Settings reloaded."; } };
 
   $("settingsSpoolmanTest").onclick = async () => {
     const status = $("settingsSpoolmanTestStatus");
-    status.textContent = "Testing…";
+    if (!settingsCanSubmit()) { syncOpenSettings(); return; }
+    const baselineState = latestState, generation = settingsGeneration;
+    let configSaved = false, refreshed = false;
+    settingsBusy = true; syncOpenSettings(); status.textContent = "Testing…";
     try {
       // Save URL first so the backend tests the URL in the input.
-      await postJson("/api/ui/spoolman/config", { url: $("settingsSpoolmanUrl").value });
+      const testedUrl = $("settingsSpoolmanUrl").value.trim().replace(/\/+$/, "");
+      await postJson("/api/ui/spoolman/config", { url: testedUrl });
+      configSaved = true;
+      if (generation !== settingsGeneration) return;
+      settingsBaseline = settingsConfigKey({...baselineState, spoolman_config: {...baselineState.spoolman_config, url: testedUrl}});
       await postJson("/api/ui/spoolman/test", {});
       await loadSpoolmanSpools(true).catch(() => []);
-      await tick();
+      await tick(); refreshed = true;
+      if (generation !== settingsGeneration) return;
       const ok = latestState?.spoolman_status?.connected;
       status.textContent = ok ? "Reachable." : "Not reachable.";
     } catch (err) {
-      status.textContent = "Failed: " + (err?.message || String(err));
+      if (generation === settingsGeneration) status.textContent = "Failed: " + (err?.message || String(err));
+    } finally {
+      if (configSaved && !refreshed) await tick();
+      settingsBusy = false; syncOpenSettings();
     }
   };
 
   $("settingsSave").onclick = async () => {
     const status = $("settingsStatus");
-    status.textContent = "Saving…";
+    if (!settingsCanSubmit()) { syncOpenSettings(); return; }
+    const generation = settingsGeneration;
+    settingsBusy = true; syncOpenSettings(); status.textContent = "Saving…";
     try {
       const debugOn = $("settingsDebugMode").checked;
       setDebugMode(debugOn);
-      await postJson("/api/ui/printer/config", {
-        moonraker_url:        $("settingsMoonrakerUrl").value || "",
+      const baselineState = latestState;
+      const printerPayload = {
+        moonraker_url:        ($("settingsMoonrakerUrl").value || "").trim().replace(/\/+$/, ""),
         poll_interval_sec:    Number($("settingsPollInterval").value || 5),
         filament_diameter_mm: Number($("settingsFilamentDiameter").value || 1.75),
         cfs_autosync:         Boolean($("settingsCfsAutosync").checked),
         cfs_material_writes: Boolean($("settingsCfsMaterialWrites").checked),
-      });
+      };
+      const expectedPrinterKey = settingsConfigKey({...baselineState, printer_config: {...baselineState.printer_config, ...printerPayload}});
+      await postJson("/api/ui/printer/config", printerPayload);
+      if (generation !== settingsGeneration) { await tick(); return; }
+      const observedKey = settingsConfigKey(latestState);
+      if (!stateAvailable || (observedKey !== settingsBaseline && observedKey !== expectedPrinterKey)) throw new Error("Dashboard state changed; reload settings before saving the remaining changes.");
       const spoolmanPayload = {
         url:               $("settingsSpoolmanUrl").value || "",
         enabled:           Boolean($("settingsSpoolmanEnabled").checked),
@@ -722,11 +880,13 @@ function initSettings() {
         spoolmanPayload.dry_run = Boolean($("settingsSpoolmanDryRun").checked);
       }
       await postJson("/api/ui/spoolman/config", spoolmanPayload);
+      if (generation !== settingsGeneration) { await tick(); return; }
       status.textContent = "Saved.";
+      settingsBaseline = null; settingsInitialValues = null; settingsStale = false;
       await tick();
     } catch (err) {
-      status.textContent = "Could not save: " + (err?.message || String(err));
-    }
+      if (generation === settingsGeneration) status.textContent = "Could not save: " + (err?.message || String(err));
+    } finally { settingsBusy = false; syncOpenSettings(); }
   };
 
   $("settingsUpdateCheck").onclick = checkAppUpdate;
@@ -1148,7 +1308,7 @@ function renderHistory(state, slots, connectedBoxes) {
   if (!wrap) return;
   wrap.innerHTML = "";
   const history = state.slot_history || {};
-  const active = state.cfs_active_slot || null;
+  const active = reportedActiveSlot(state);
 
   for (const sid of buildSlotIds(connectedBoxes)) {
     const meta = slotMeta(state, slots, sid);
@@ -1222,67 +1382,54 @@ function renderMoonHistory(state) {
 
 /* ---------- active job ---------- */
 
-function buildCfsStripItem(state, slots, sid, isActive) {
-  const meta = slotMeta(state, slots, sid);
-  const item = el("div", { class: "cfs-strip-item" + (isActive ? " is-active" : "") + (meta.present === false ? " is-empty" : "") });
-  const swatch = el("span", { class: "cfs-strip-swatch" + (meta.present === false ? " absent" : "") });
-  if (meta.present !== false) swatch.style.background = meta.color;
-  item.appendChild(swatch);
-  item.appendChild(el("span", { class: "cfs-strip-id", text: sid }));
-  item.appendChild(el("span", { class: "cfs-strip-name", text: cfsLabel(meta) }));
-  return item;
+function printerBadgeText(state) {
+  const track = String(state.job_track_last_state || "").toLowerCase();
+  if (track === "printing" || track === "paused") return track;
+  if (state.job_track_name) return "tracking";
+  if (track === "standby") return "idle";
+  return "connected";
 }
 
-function buildCfsStrip(state, slots, connectedBoxes, active) {
-  const strip = el("div", { class: "cfs-strip" });
-  for (const sid of buildSlotIds(connectedBoxes)) {
-    strip.appendChild(buildCfsStripItem(state, slots, sid, sid === active));
+function jobPresentation(state) {
+  const track = String(state.job_track_last_state || "").toLowerCase();
+  const job = state.job_track_name || ((track === "printing" || track === "paused") ? state.current_job : "") || "";
+  const visible = Boolean(job) || track === "printing" || track === "paused";
+  const current = state.spoolman_config || {}, frozen = state.job_track_start_config || current;
+  let mode = "Sync disabled";
+  if (current.enabled === true && frozen.enabled === true) {
+    if (current.dry_run !== false || frozen.dry_run !== false) mode = "Dry run";
+    else if (!state.job_track_start_config) mode = current.sync_mode === "live" ? "Configured live sync" : "Configured post-print sync";
+    else mode = frozen.sync_mode === "live" ? "Live sync" : "Will sync after print";
   }
-  return strip;
+  return {track, job, visible, mode};
+}
+
+function trackedUsage(state) {
+  return Object.entries(state.job_track_slot_mm || {}).filter(([, amount]) => Number(amount) > 0).map(([sid, amount]) => {
+    const grams = state.job_track_slot_g?.[sid];
+    return `${sid}: ${fmtMm(amount)}${typeof grams === "number" && Number.isFinite(grams) && grams >= 0 ? ` · ${fmtG(grams)}` : ""}`;
+  }).join(" · ");
 }
 
 function renderActiveJob(state, slots, connectedBoxes) {
-  const body = $("jobBody");
-  const meta = $("jobMeta");
-  if (!body) return;
+  const body = $("jobBody"), meta = $("jobMeta"); if (!body) return;
   body.innerHTML = "";
-
-  const active = state.cfs_active_slot || null;
-  const isPrinting = String(state.job_track_last_state || "").toLowerCase() === "printing";
-  const jobName = state.job_track_name || state.current_job || "";
-
-  if (!active || !(slots?.[active] || state.slots?.[active])) {
-    if (meta) meta.textContent = isPrinting ? "Printing · no CFS slot reported" : "No active CFS slot";
-    body.appendChild(el("div", { class: "job-empty", text: isPrinting
-      ? `Printing ${jobName || "(unnamed job)"} — CFS has not reported an active slot.`
-      : "No active CFS slot selected." }));
-    body.appendChild(buildCfsStrip(state, slots, connectedBoxes, active));
-    return;
+  const {track, job, visible, mode} = jobPresentation(state);
+  const active = reportedActiveSlot(state);
+  const panel = body.closest(".panel-job");
+  if (!visible) {
+    if (panel) panel.hidden = true;
+    if (meta) meta.textContent = "Idle";
+    body.appendChild(el("span", {class:"job-empty", text:"No active print"})); return;
   }
-
-  const m = slotMeta(state, slots, active);
-  if (meta) meta.textContent = isPrinting ? "Printing now" : "CFS ready";
-
-  const slotMm = state.job_track_slot_mm && typeof state.job_track_slot_mm === "object" ? Number(state.job_track_slot_mm[active] || 0) : 0;
-  const slotG  = state.job_track_slot_g  && typeof state.job_track_slot_g  === "object" ? Number(state.job_track_slot_g[active]  || 0) : 0;
-
-  const swatch = el("div", { class: "job-swatch", style: { background: m.color } });
-  const main = el("div", { class: "job-main" }, [
-    el("div", { class: "job-slot-id", text: `CFS SLOT ${active}` }),
-    el("div", { class: "job-name", text: cfsLabel(m) }),
-    el("div", { class: "job-sub", text: cfsSubText(m) }),
-    el("div", { class: "job-print", text: isPrinting ? `Printing ${jobName || "(unnamed job)"}` : "No active print" }),
-  ]);
-
-  let live = null;
-  if (isPrinting && slotMm > 0) {
-    live = el("div", { class: "job-live" }, [
-      el("span", { class: "pulse" }),
-      el("span", { text: `${fmtMm(slotMm)}${slotG > 0 ? ` · ${fmtG(slotG)}` : ""}` }),
-    ]);
-  }
-  body.appendChild(el("div", { class: "job-active" }, [swatch, main, live]));
-  body.appendChild(buildCfsStrip(state, slots, connectedBoxes, active));
+  if (panel) panel.hidden = false;
+  if (meta) meta.textContent = track === "paused" ? "Paused" : track === "printing" ? "Printing" : "Finalizing";
+  const mapped = active && state.spoolman_config?.slot_mappings?.[active];
+  const used = active && state.job_track_slot_mm?.[active];
+  const tracked = trackedUsage(state);
+  body.appendChild(el("div", {class:"job-summary"}, [el("strong", {text:job || "(unnamed print)"}),
+    el("span", {text:active ? `Active slot ${active}${mapped ? ` · spool #${mapped}` : " · unmapped"}` : state.cfs_active_slot ? `Active slot ${state.cfs_active_slot} · printer unavailable` : "Active slot unknown"}),
+    el("span", {text:tracked ? `Tracked ${tracked}` : used != null ? `${fmtMm(used)} tracked` : "Usage unavailable"}), el("span", {text:mode})]));
 }
 
 /* ---------- warnings ---------- */
@@ -1312,7 +1459,7 @@ function render(state) {
   const printerOk = !!state.printer_connected;
   const printerErr = printerErrorLabel(state.printer_last_error);
   setCStat("printerBadge", printerOk ? "ok" : "bad",
-    printerOk ? "connected" : ("offline" + (printerErr ? " · " + printerErr : "")));
+    printerOk ? printerBadgeText(state) : ("offline" + (printerErr ? " · " + printerErr : "")));
 
   const cfsOk = !!state.cfs_connected;
   setCStat("cfsBadge", cfsOk ? "ok" : (printerOk ? "warn" : "idle"),
@@ -1333,6 +1480,11 @@ function render(state) {
   // Slots / boxes
   const slots = (state.cfs_slots && Object.keys(state.cfs_slots).length) ? state.cfs_slots : state.slots;
   const connectedBoxes = connectedBoxesFor(slots);
+  for (const [sid, mapped] of Object.entries(scfg.slot_mappings || {})) {
+    if (mapped && /^[1-4][A-D]$/.test(sid) && !connectedBoxes.includes(sid[0])) connectedBoxes.push(sid[0]);
+  }
+  if (selectedSlot && !connectedBoxes.includes(selectedSlot[0])) connectedBoxes.push(selectedSlot[0]);
+  connectedBoxes.sort();
 
   ensureSpoolmanSpoolsLoadedForPanel(scfg);
 
@@ -1341,20 +1493,33 @@ function render(state) {
     const mappings = scfg.slot_mappings || {};
     const slotIds = buildSlotIds(connectedBoxes);
     const mappedCount = slotIds.filter((sid) => Number(mappings[sid] || 0) > 0).length;
-    cfsMetaNode.textContent = `${mappedCount}/${slotIds.length} mapped`;
+    const candidate = connectedBoxes.length === 1 ? slots?._boxes?.[connectedBoxes[0]] : null;
+    const bi = candidate?.connected === false ? null : candidate;
+    const climate = [typeof bi?.temperature_c === "number" ? `${Math.round(bi.temperature_c)}°C` : "", typeof bi?.humidity_pct === "number" ? `${Math.round(bi.humidity_pct)}% RH` : ""].filter(Boolean);
+    cfsMetaNode.textContent = [`${mappedCount}/${slotIds.length} mapped`, ...climate].join(" · ");
   }
 
   const grid = $("cfsGrid");
+  const selectedIds = buildSlotIds(connectedBoxes);
+  if (!selectionChosen && spoolmanSpoolsLoadedAt) {
+    const preferred = selectedIds.find(sid => slotComparison(state, sid, findSpool(scfg.slot_mappings?.[sid]), scfg.slot_mappings?.[sid]).kind === "diff");
+    selectedSlot = preferred || selectedSlot || selectedIds[0] || null;
+    selectionChosen = true;
+  }
+  if (!selectedSlot || !selectedIds.includes(selectedSlot)) selectedSlot = selectedIds[0] || null;
+  const focusedSlot = document.activeElement?.dataset?.slot;
+  const focusedAction = $("slotDetail")?.contains(document.activeElement) ? document.activeElement?.dataset?.action : null;
   if (grid) {
     grid.innerHTML = "";
     const boxesInfo = (slots && slots._boxes) ? slots._boxes : {};
     for (const boxNum of connectedBoxes) {
-      const bi = boxesInfo[boxNum] || {};
+      const boxInfo = boxesInfo[boxNum] || {};
+      const bi = boxInfo.connected === false ? {} : boxInfo;
       const env = el("div", { class: "cfs-box-env" });
       if (typeof bi.temperature_c === "number") env.appendChild(el("span", { class: "env", text: `${Math.round(bi.temperature_c)}°C` }));
       if (typeof bi.humidity_pct  === "number") env.appendChild(el("span", { class: "env", text: `${Math.round(bi.humidity_pct)}% RH` }));
 
-      const head = el("div", { class: "cfs-box-head" }, [
+      const head = el("div", { class: "cfs-box-head" + (connectedBoxes.length === 1 ? " single-box" : "") }, [
         el("span", { class: "cfs-box-title", text: `BOX ${boxNum}` }),
         env.childNodes.length ? env : el("span"),
       ]);
@@ -1367,6 +1532,13 @@ function render(state) {
     }
   }
 
+  if (focusedSlot && grid) grid.querySelector(`[data-slot="${focusedSlot}"]`)?.focus({preventScroll:true});
+  renderSlotDetail(state, slots);
+  if (focusedAction) {
+    const detail = $("slotDetail"), action = detail?.querySelector(`[data-action="${focusedAction}"]`);
+    (action || detail)?.focus({preventScroll:true});
+  }
+  renderLatestPrint();
   renderActiveJob(state, slots, connectedBoxes);
   renderHistory(state, slots, connectedBoxes);
   renderMoonHistory(state);
@@ -1386,15 +1558,32 @@ function render(state) {
 async function tick() {
   const auditPromise = getJson("/api/ui/audits").then(
     (auditPayload) => {
+      auditLoadError = false;
       latestAuditPayload = auditPayload.result || auditPayload;
       renderPrintAudits(latestState || {});
+      renderLatestPrint();
     },
-    () => renderAuditUnavailable(),
+    () => { auditLoadError = true; latestAuditPayload = {audits: [], legacy_records: []}; renderAuditUnavailable(); renderLatestPrint(); },
   );
   try {
     const statePayload = await getJson("/api/ui/state");
+    stateAvailable = true;
+    $("stateError").hidden = true; $("historyStale").hidden = true;
+    const prints = $("navPrints").getAttribute("aria-current") === "page";
+    $("slotsView").hidden = prints; $("printsView").hidden = !prints;
     render(statePayload.result || statePayload);
+    lastHistoryState = latestState;
+    syncOpenSettings();
   } catch {
+    stateAvailable = false; latestState = null;
+    invalidateCfsPreview?.();
+    spoolmanSpools = []; spoolmanSpoolsLoadedAt = 0;
+    $("stateError").hidden = false; $("slotsView").hidden = true;
+    $("printsView").hidden = $("navPrints").getAttribute("aria-current") !== "page";
+    $("historyStale").hidden = false;
+    $("historyStale").textContent = lastHistoryState ? "Slot and Moonraker history is from the last successful dashboard refresh." : "Slot and Moonraker history is unavailable until the dashboard reconnects.";
+    const clear = $("clearAccountingBtn"); if (clear) { clear.disabled = true; clear.title = "Dashboard state unavailable"; }
+    syncOpenSettings();
     setCStat("printerBadge", "warn", "—");
     setCStat("cfsBadge", "warn", "—");
     setCStat("spoolmanBadge", "warn", "—");
@@ -1405,7 +1594,8 @@ async function tick() {
 let refreshTimer = null;
 let refreshMs = Number(localStorage.getItem("refreshMs") || 10000);
 if (!Number.isFinite(refreshMs) || refreshMs < 2000) refreshMs = 10000;
-let refreshPaused = localStorage.getItem("refreshPaused") === "1";
+let userRefreshPaused = localStorage.getItem("refreshPaused") === "1";
+let refreshPaused = userRefreshPaused;
 
 function applyRefreshTimer() {
   if (refreshTimer) clearInterval(refreshTimer);
@@ -1413,6 +1603,8 @@ function applyRefreshTimer() {
   if (!refreshPaused) refreshTimer = setInterval(tick, refreshMs);
   const sel = $("refreshSelect");
   const btn = $("refreshToggle");
+  const notice = $("refreshPausedNotice");
+  if (notice) notice.hidden = !userRefreshPaused;
   if (sel) sel.value = String(refreshMs);
   if (btn) {
     btn.classList.toggle("paused", refreshPaused);
@@ -1437,12 +1629,15 @@ function initRefreshControls() {
   }
   if (btn) {
     btn.onclick = () => {
-      refreshPaused = !refreshPaused;
-      localStorage.setItem("refreshPaused", refreshPaused ? "1" : "0");
+      userRefreshPaused = !userRefreshPaused;
+      refreshPaused = userRefreshPaused;
+      localStorage.setItem("refreshPaused", userRefreshPaused ? "1" : "0");
       if (!refreshPaused) tick();
       applyRefreshTimer();
     };
   }
+  const notice = $("refreshPausedNotice");
+  if (notice) notice.onclick = () => { if (userRefreshPaused) btn?.click(); };
   applyRefreshTimer();
 }
 
@@ -1452,7 +1647,7 @@ function initClearAccounting() {
   const btn = $("clearAccountingBtn");
   if (!btn) return;
   btn.onclick = async () => {
-    if (!isDebugMode()) return;
+    if (!isDebugMode() || !stateAvailable) return;
     if (!confirm("Clear local accounting data, sync records, and print audits?\n\nThis only affects local bookkeeping. Spoolman is not touched.")) return;
     await postJson("/api/ui/accounting/clear", {});
     await tick();
@@ -1478,12 +1673,10 @@ function applyTheme(theme) {
 function initThemeToggle() {
   const btn = $("themeToggle");
   const saved = localStorage.getItem("theme");
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  applyTheme(saved || (prefersDark ? "dark" : "light"));
+  applyTheme(saved || "dark");
   if (!btn) return;
   btn.onclick = () => {
-    const isDark = document.documentElement.classList.contains("dark") ||
-      (!document.documentElement.classList.contains("light") && prefersDark);
+    const isDark = !document.documentElement.classList.contains("light");
     const next = isDark ? "light" : "dark";
     localStorage.setItem("theme", next);
     applyTheme(next);
@@ -1491,6 +1684,18 @@ function initThemeToggle() {
 }
 
 function boot() {
+  const refresh = document.querySelector(".refresh-ctl"), refreshTarget = $("settingsRefreshControls");
+  if (refresh && refreshTarget) refreshTarget.appendChild(refresh);
+  const selectView = (prints) => {
+    $("slotsView").hidden = !stateAvailable || prints; $("printsView").hidden = !prints;
+    for (const [id, selected] of [["navSlots", !prints], ["navPrints", prints]]) {
+      $(id).classList.toggle("is-selected", selected);
+      if (selected) $(id).setAttribute("aria-current", "page"); else $(id).removeAttribute("aria-current");
+    }
+  };
+  $("navSlots").onclick = () => selectView(false);
+  $("navPrints").onclick = () => selectView(true);
+  $("navSettings").onclick = () => openSettingsModal();
   initThemeToggle();
   initSettings();
   initModalCloses();

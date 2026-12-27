@@ -35,6 +35,8 @@ jobs:
           node --check static/audit-actions.js
           node tests/test_audit_actions.js
           node tests/test_cfs_ui.js
+          node tests/test_box_overview.js
+          node tests/test_dashboard_resilience.js
 
       - name: Compile Python files
         run: python -m py_compile main.py models/schemas.py audit_policy.py gcode_utils.py cfs_materials.py

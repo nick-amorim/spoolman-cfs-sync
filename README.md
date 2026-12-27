@@ -411,32 +411,17 @@ Do not commit `data/config.json`. It is intentionally ignored by Git.
 
 ## UI Guide
 
-### Box Cards
+### Slots and active print
 
-Shows connected CFS boxes and slots. Each slot displays:
-
-- slot label
-- material
-- color
-- local remaining weight, if a local reference was set
-- active/ready/empty state
-
-If the printer does not report an active CFS slot, the active slot panel shows
-`No active slot` instead of falling back to `1A`.
-
-### Active Slot
-
-Shows the currently reported CFS active slot. During printing, it can show live
-slot usage based on parsed executed G-code.
+The Slots view shows four physical bays per box. Select a bay to compare its mapped Spoolman spool with the printer's reported material and color, change or remove its mapping, configure printer metadata, or open its local weight reference. Missing data, empty slots, and confirmed differences are labeled separately. The active print panel appears while a print is tracked and identifies an unknown active slot explicitly. A paused auto-refresh indicator stays visible in the header until resumed. Usage is based on parsed executed G-code.
 
 ### History By Slot
 
-Shows recent local usage entries per slot. This is local app history and is kept
-separate from Spoolman inventory.
+The Prints view shows recent local usage entries per slot, print audits, and Moonraker history. Local history is separate from Spoolman inventory. If dashboard state is unavailable, Prints and independently loaded audits remain accessible; any previously loaded slot and Moonraker history is marked as stale.
 
 ### Local Spool Weight
 
-Click a slot to open the local spool editor:
+Select a slot and choose **Local weight** to open the local spool editor:
 
 - **Current weight (g)** updates the local remaining-weight reference.
 - **New spool (g)** starts a new local spool epoch for that slot.
@@ -578,6 +563,6 @@ Spoolman:
 
 ### CFS material configuration
 
-The mapped slot's **Configure CFS** action reads the printer material library and previews changes to its material and color. Enable **Allow CFS material changes** in Settings to permit applying a preview; it is off by default and independent of Spoolman synchronization. Applying changes only printer slot metadata, not Spoolman inventory, feeder motion, or temperatures. The printer must report idle, the feeder must be stationary, and the connected slot must contain an editable non-RFID spool. The app checks the mapping, spool, profile, and printer state again before sending one command, then checks a fresh printer readback. If confirmation is uncertain, check the printer before trying again. Recent changes and errors appear in the slot editor.
+The selected slot's **Preview printer change** action reads the printer material library and previews changes to its material and color. Enable **Allow CFS material changes** in Settings to permit applying a preview; it is off by default and independent of Spoolman synchronization. Applying changes only printer slot metadata, not Spoolman inventory, feeder motion, or temperatures. The printer must report idle, the feeder must be stationary, and the connected slot must contain an editable non-RFID spool. The app checks the mapping, spool, profile, and printer state again before sending one command, then checks a fresh printer readback. If confirmation is uncertain, check the printer before trying again. Recent changes and errors appear in the slot editor.
 
 **Save profile for filament** stores the selected preference only. **Preview** checks and displays the proposed printer change; **Apply to printer** sends it after review. A profile can be saved per Spoolman filament. The picker offers an opt-in to apply that saved profile when mapping a different spool; this is off by default and still requires the printer-write setting and all safety checks. Mapping continues independently when the printer is unavailable. The feature uses the Creality LAN WebSocket on port 9999 of the configured Moonraker host and requires a single RGB spool color and a matching material type. Printer firmware and network configurations vary; the protocol is based on [Creality LAN protocol documentation](https://github.com/heydemoura/creality-orca-integration/blob/main/docs/protocol.md).
