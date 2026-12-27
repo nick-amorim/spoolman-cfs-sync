@@ -623,6 +623,7 @@ button.audit-row:hover { background: var(--surface-3); border-color: var(--accen
   cursor: pointer;
   transition: background .15s ease, transform .05s ease, opacity .15s ease;
 }
+.btn[hidden] { display: none !important; }
 .btn:hover { background: var(--accent-2); }
 .btn:active { transform: translateY(1px); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
