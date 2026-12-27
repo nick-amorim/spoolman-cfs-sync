@@ -370,7 +370,7 @@ a { color: var(--accent); }
   background: repeating-linear-gradient(45deg, var(--surface-3), var(--surface-3) 4px, var(--surface-2) 4px, var(--surface-2) 8px) !important;
 }
 .slot-main { min-width: 0; }
-.slot-id-row { display: flex; align-items: center; gap: 8px; }
+.slot-id-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .slot-id {
   font-family: var(--font-mono); font-weight: 700; font-size: 12px;
   padding: 2px 6px; border-radius: 6px;
@@ -826,7 +826,10 @@ button.audit-row:hover { background: var(--surface-3); border-color: var(--accen
   .dash { padding: 14px; gap: 12px; }
   .job-active { grid-template-columns: 48px 1fr; }
   .job-live { grid-column: 1 / -1; justify-self: stretch; justify-content: center; }
-  .slot-card { grid-template-columns: 32px minmax(0,1fr) auto auto; }
+  .slot-card { grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; }
+  .slot-remaining { min-width: 0; }
+  .slot-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
+  .slot-actions .btn-mini { flex: 1 1 auto; }
   .sync-row { grid-template-columns: auto 1fr auto; }
   .sync-row .sync-arrow { display: none; }
   .audit-row { grid-template-columns: minmax(0, 1fr) auto; }
@@ -847,3 +850,8 @@ button.audit-row:hover { background: var(--surface-3); border-color: var(--accen
   .audit-spool-head { grid-template-columns: auto minmax(0, 1fr); }
   .audit-spool-head .chip { grid-column: 1 / -1; justify-self: start; }
 }
+
+.cfs-preview-row { display: flex; align-items: center; gap: 0.5rem; color: var(--text); padding: 0.4rem 0; flex-wrap: wrap; }
+.cfs-preview-row strong { min-width: 4rem; }
+
+.cfs-preview-row .spool-mini-swatch { display: inline-block; width: 16px; height: 16px; flex: 0 0 16px; border: 1px solid var(--line-strong); border-radius: 4px; }

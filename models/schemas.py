@@ -274,6 +274,7 @@ class UiSpoolmanConfigRequest(BaseModel):
 
 
 class UiPrinterConfigRequest(BaseModel):
+    cfs_material_writes: Optional[StrictBool] = None
     moonraker_url: Optional[str] = None
     poll_interval_sec: Optional[float] = None
     filament_diameter_mm: Optional[float] = None
