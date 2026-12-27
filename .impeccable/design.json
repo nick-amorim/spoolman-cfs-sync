@@ -1,0 +1,692 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-27T20:39:55.056805+00:00",
+  "title": "Design System: CFS Sync",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Control blue",
+        "tonalRamp": [
+          "oklch(15% 0.0540 261.9)",
+          "oklch(26% 0.0965 261.9)",
+          "oklch(38% 0.1544 261.9)",
+          "oklch(49% 0.1930 261.9)",
+          "oklch(61% 0.1930 261.9)",
+          "oklch(72% 0.1506 261.9)",
+          "oklch(84% 0.0888 261.9)",
+          "oklch(95% 0.0347 261.9)"
+        ]
+      },
+      "accent-2": {
+        "role": "primary",
+        "displayName": "Hover blue",
+        "tonalRamp": [
+          "oklch(15% 0.0528 261.4)",
+          "oklch(26% 0.0942 261.4)",
+          "oklch(38% 0.1508 261.4)",
+          "oklch(49% 0.1884 261.4)",
+          "oklch(61% 0.1884 261.4)",
+          "oklch(72% 0.1470 261.4)",
+          "oklch(84% 0.0867 261.4)",
+          "oklch(95% 0.0339 261.4)"
+        ]
+      },
+      "accent-line": {
+        "role": "primary",
+        "displayName": "Selection edge",
+        "tonalRamp": [
+          "oklch(15% 0.0407 251.0)",
+          "oklch(26% 0.0727 251.0)",
+          "oklch(38% 0.1163 251.0)",
+          "oklch(49% 0.1454 251.0)",
+          "oklch(61% 0.1454 251.0)",
+          "oklch(72% 0.1134 251.0)",
+          "oklch(84% 0.0669 251.0)",
+          "oklch(95% 0.0262 251.0)"
+        ]
+      },
+      "accent-bg": {
+        "role": "primary",
+        "displayName": "Selection tint",
+        "tonalRamp": [
+          "oklch(15% 0.0163 260.5)",
+          "oklch(26% 0.0292 260.5)",
+          "oklch(38% 0.0467 260.5)",
+          "oklch(49% 0.0583 260.5)",
+          "oklch(61% 0.0583 260.5)",
+          "oklch(72% 0.0455 260.5)",
+          "oklch(84% 0.0268 260.5)",
+          "oklch(95% 0.0105 260.5)"
+        ]
+      },
+      "bg": {
+        "role": "neutral",
+        "displayName": "Graphite",
+        "tonalRamp": [
+          "oklch(15% 0.0032 260.6)",
+          "oklch(26% 0.0058 260.6)",
+          "oklch(38% 0.0093 260.6)",
+          "oklch(49% 0.0116 260.6)",
+          "oklch(61% 0.0116 260.6)",
+          "oklch(72% 0.0090 260.6)",
+          "oklch(84% 0.0053 260.6)",
+          "oklch(95% 0.0021 260.6)"
+        ]
+      },
+      "surface-1": {
+        "role": "neutral",
+        "displayName": "Panel",
+        "tonalRamp": [
+          "oklch(15% 0.0049 259.7)",
+          "oklch(26% 0.0088 259.7)",
+          "oklch(38% 0.0141 259.7)",
+          "oklch(49% 0.0176 259.7)",
+          "oklch(61% 0.0176 259.7)",
+          "oklch(72% 0.0138 259.7)",
+          "oklch(84% 0.0081 259.7)",
+          "oklch(95% 0.0032 259.7)"
+        ]
+      },
+      "surface-2": {
+        "role": "neutral",
+        "displayName": "Field",
+        "tonalRamp": [
+          "oklch(15% 0.0059 260.6)",
+          "oklch(26% 0.0106 260.6)",
+          "oklch(38% 0.0169 260.6)",
+          "oklch(49% 0.0212 260.6)",
+          "oklch(61% 0.0212 260.6)",
+          "oklch(72% 0.0165 260.6)",
+          "oklch(84% 0.0097 260.6)",
+          "oklch(95% 0.0038 260.6)"
+        ]
+      },
+      "surface-3": {
+        "role": "neutral",
+        "displayName": "Hover surface",
+        "tonalRamp": [
+          "oklch(15% 0.0071 255.7)",
+          "oklch(26% 0.0126 255.7)",
+          "oklch(38% 0.0202 255.7)",
+          "oklch(49% 0.0252 255.7)",
+          "oklch(61% 0.0252 255.7)",
+          "oklch(72% 0.0197 255.7)",
+          "oklch(84% 0.0116 255.7)",
+          "oklch(95% 0.0045 255.7)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Divider",
+        "tonalRamp": [
+          "oklch(15% 0.0083 256.2)",
+          "oklch(26% 0.0149 256.2)",
+          "oklch(38% 0.0238 256.2)",
+          "oklch(49% 0.0298 256.2)",
+          "oklch(61% 0.0298 256.2)",
+          "oklch(72% 0.0232 256.2)",
+          "oklch(84% 0.0137 256.2)",
+          "oklch(95% 0.0054 256.2)"
+        ]
+      },
+      "line-strong": {
+        "role": "neutral",
+        "displayName": "Strong border",
+        "tonalRamp": [
+          "oklch(15% 0.0082 257.7)",
+          "oklch(26% 0.0146 257.7)",
+          "oklch(38% 0.0233 257.7)",
+          "oklch(49% 0.0291 257.7)",
+          "oklch(61% 0.0291 257.7)",
+          "oklch(72% 0.0227 257.7)",
+          "oklch(84% 0.0134 257.7)",
+          "oklch(95% 0.0052 257.7)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Text",
+        "tonalRamp": [
+          "oklch(15% 0.0016 264.5)",
+          "oklch(26% 0.0029 264.5)",
+          "oklch(38% 0.0046 264.5)",
+          "oklch(49% 0.0058 264.5)",
+          "oklch(61% 0.0058 264.5)",
+          "oklch(72% 0.0045 264.5)",
+          "oklch(84% 0.0026 264.5)",
+          "oklch(95% 0.0010 264.5)"
+        ]
+      },
+      "text-dim": {
+        "role": "neutral",
+        "displayName": "Secondary text",
+        "tonalRamp": [
+          "oklch(15% 0.0053 258.4)",
+          "oklch(26% 0.0094 258.4)",
+          "oklch(38% 0.0151 258.4)",
+          "oklch(49% 0.0189 258.4)",
+          "oklch(61% 0.0189 258.4)",
+          "oklch(72% 0.0147 258.4)",
+          "oklch(84% 0.0087 258.4)",
+          "oklch(95% 0.0034 258.4)"
+        ]
+      },
+      "text-mute": {
+        "role": "neutral",
+        "displayName": "Muted text",
+        "tonalRamp": [
+          "oklch(15% 0.0070 256.1)",
+          "oklch(26% 0.0125 256.1)",
+          "oklch(38% 0.0199 256.1)",
+          "oklch(49% 0.0249 256.1)",
+          "oklch(61% 0.0249 256.1)",
+          "oklch(72% 0.0194 256.1)",
+          "oklch(84% 0.0115 256.1)",
+          "oklch(95% 0.0045 256.1)"
+        ]
+      },
+      "ok": {
+        "role": "neutral",
+        "displayName": "Connected",
+        "tonalRamp": [
+          "oklch(15% 0.0073 253.6)",
+          "oklch(26% 0.0131 253.6)",
+          "oklch(38% 0.0210 253.6)",
+          "oklch(49% 0.0262 253.6)",
+          "oklch(61% 0.0262 253.6)",
+          "oklch(72% 0.0204 253.6)",
+          "oklch(84% 0.0121 253.6)",
+          "oklch(95% 0.0047 253.6)"
+        ]
+      },
+      "info": {
+        "role": "secondary",
+        "displayName": "Active slot",
+        "tonalRamp": [
+          "oklch(15% 0.0269 234.0)",
+          "oklch(26% 0.0481 234.0)",
+          "oklch(38% 0.0769 234.0)",
+          "oklch(49% 0.0962 234.0)",
+          "oklch(61% 0.0962 234.0)",
+          "oklch(72% 0.0750 234.0)",
+          "oklch(84% 0.0442 234.0)",
+          "oklch(95% 0.0173 234.0)"
+        ]
+      },
+      "warn": {
+        "role": "secondary",
+        "displayName": "Warning",
+        "tonalRamp": [
+          "oklch(15% 0.0461 70.1)",
+          "oklch(26% 0.0823 70.1)",
+          "oklch(38% 0.1317 70.1)",
+          "oklch(49% 0.1647 70.1)",
+          "oklch(61% 0.1647 70.1)",
+          "oklch(72% 0.1284 70.1)",
+          "oklch(84% 0.0757 70.1)",
+          "oklch(95% 0.0296 70.1)"
+        ]
+      },
+      "bad": {
+        "role": "secondary",
+        "displayName": "Failure",
+        "tonalRamp": [
+          "oklch(15% 0.0465 22.2)",
+          "oklch(26% 0.0831 22.2)",
+          "oklch(38% 0.1329 22.2)",
+          "oklch(49% 0.1661 22.2)",
+          "oklch(61% 0.1661 22.2)",
+          "oklch(72% 0.1296 22.2)",
+          "oklch(84% 0.0764 22.2)",
+          "oklch(95% 0.0299 22.2)"
+        ]
+      },
+      "light-accent": {
+        "role": "primary",
+        "displayName": "Light · Control blue",
+        "tonalRamp": [
+          "oklch(15% 0.0498 261.3)",
+          "oklch(26% 0.0888 261.3)",
+          "oklch(38% 0.1422 261.3)",
+          "oklch(49% 0.1777 261.3)",
+          "oklch(61% 0.1777 261.3)",
+          "oklch(72% 0.1386 261.3)",
+          "oklch(84% 0.0817 261.3)",
+          "oklch(95% 0.0320 261.3)"
+        ]
+      },
+      "light-accent-2": {
+        "role": "primary",
+        "displayName": "Light · Hover blue",
+        "tonalRamp": [
+          "oklch(15% 0.0462 261.3)",
+          "oklch(26% 0.0826 261.3)",
+          "oklch(38% 0.1321 261.3)",
+          "oklch(49% 0.1651 261.3)",
+          "oklch(61% 0.1651 261.3)",
+          "oklch(72% 0.1288 261.3)",
+          "oklch(84% 0.0760 261.3)",
+          "oklch(95% 0.0297 261.3)"
+        ]
+      },
+      "light-accent-line": {
+        "role": "primary",
+        "displayName": "Light · Selection edge",
+        "tonalRamp": [
+          "oklch(15% 0.0480 258.8)",
+          "oklch(26% 0.0858 258.8)",
+          "oklch(38% 0.1373 258.8)",
+          "oklch(49% 0.1716 258.8)",
+          "oklch(61% 0.1716 258.8)",
+          "oklch(72% 0.1338 258.8)",
+          "oklch(84% 0.0789 258.8)",
+          "oklch(95% 0.0309 258.8)"
+        ]
+      },
+      "light-accent-bg": {
+        "role": "primary",
+        "displayName": "Light · Selection tint",
+        "tonalRamp": [
+          "oklch(15% 0.0068 259.8)",
+          "oklch(26% 0.0121 259.8)",
+          "oklch(38% 0.0193 259.8)",
+          "oklch(49% 0.0241 259.8)",
+          "oklch(61% 0.0241 259.8)",
+          "oklch(72% 0.0188 259.8)",
+          "oklch(84% 0.0111 259.8)",
+          "oklch(95% 0.0043 259.8)"
+        ]
+      },
+      "light-bg": {
+        "role": "neutral",
+        "displayName": "Light · Canvas",
+        "tonalRamp": [
+          "oklch(15% 0.0022 253.9)",
+          "oklch(26% 0.0040 253.9)",
+          "oklch(38% 0.0064 253.9)",
+          "oklch(49% 0.0080 253.9)",
+          "oklch(61% 0.0080 253.9)",
+          "oklch(72% 0.0062 253.9)",
+          "oklch(84% 0.0037 253.9)",
+          "oklch(95% 0.0014 253.9)"
+        ]
+      },
+      "light-surface-1": {
+        "role": "neutral",
+        "displayName": "Light · Panel",
+        "tonalRamp": [
+          "oklch(15% 0.0000 146.3)",
+          "oklch(26% 0.0000 146.3)",
+          "oklch(38% 0.0000 146.3)",
+          "oklch(49% 0.0000 146.3)",
+          "oklch(61% 0.0000 146.3)",
+          "oklch(72% 0.0000 146.3)",
+          "oklch(84% 0.0000 146.3)",
+          "oklch(95% 0.0000 146.3)"
+        ]
+      },
+      "light-surface-2": {
+        "role": "neutral",
+        "displayName": "Light · Field",
+        "tonalRamp": [
+          "oklch(15% 0.0013 258.3)",
+          "oklch(26% 0.0023 258.3)",
+          "oklch(38% 0.0036 258.3)",
+          "oklch(49% 0.0045 258.3)",
+          "oklch(61% 0.0045 258.3)",
+          "oklch(72% 0.0035 258.3)",
+          "oklch(84% 0.0021 258.3)",
+          "oklch(95% 0.0008 258.3)"
+        ]
+      },
+      "light-surface-3": {
+        "role": "neutral",
+        "displayName": "Light · Hover surface",
+        "tonalRamp": [
+          "oklch(15% 0.0035 255.5)",
+          "oklch(26% 0.0063 255.5)",
+          "oklch(38% 0.0101 255.5)",
+          "oklch(49% 0.0126 255.5)",
+          "oklch(61% 0.0126 255.5)",
+          "oklch(72% 0.0098 255.5)",
+          "oklch(84% 0.0058 255.5)",
+          "oklch(95% 0.0023 255.5)"
+        ]
+      },
+      "light-line": {
+        "role": "neutral",
+        "displayName": "Light · Divider",
+        "tonalRamp": [
+          "oklch(15% 0.0054 255.5)",
+          "oklch(26% 0.0097 255.5)",
+          "oklch(38% 0.0155 255.5)",
+          "oklch(49% 0.0193 255.5)",
+          "oklch(61% 0.0193 255.5)",
+          "oklch(72% 0.0151 255.5)",
+          "oklch(84% 0.0089 255.5)",
+          "oklch(95% 0.0035 255.5)"
+        ]
+      },
+      "light-line-strong": {
+        "role": "neutral",
+        "displayName": "Light · Strong border",
+        "tonalRamp": [
+          "oklch(15% 0.0080 249.9)",
+          "oklch(26% 0.0144 249.9)",
+          "oklch(38% 0.0230 249.9)",
+          "oklch(49% 0.0287 249.9)",
+          "oklch(61% 0.0287 249.9)",
+          "oklch(72% 0.0224 249.9)",
+          "oklch(84% 0.0132 249.9)",
+          "oklch(95% 0.0052 249.9)"
+        ]
+      },
+      "light-text": {
+        "role": "neutral",
+        "displayName": "Light · Text",
+        "tonalRamp": [
+          "oklch(15% 0.0098 255.9)",
+          "oklch(26% 0.0174 255.9)",
+          "oklch(38% 0.0279 255.9)",
+          "oklch(49% 0.0349 255.9)",
+          "oklch(61% 0.0349 255.9)",
+          "oklch(72% 0.0272 255.9)",
+          "oklch(84% 0.0160 255.9)",
+          "oklch(95% 0.0063 255.9)"
+        ]
+      },
+      "light-text-dim": {
+        "role": "neutral",
+        "displayName": "Light · Secondary text",
+        "tonalRamp": [
+          "oklch(15% 0.0123 252.5)",
+          "oklch(26% 0.0220 252.5)",
+          "oklch(38% 0.0352 252.5)",
+          "oklch(49% 0.0440 252.5)",
+          "oklch(61% 0.0440 252.5)",
+          "oklch(72% 0.0343 252.5)",
+          "oklch(84% 0.0202 252.5)",
+          "oklch(95% 0.0079 252.5)"
+        ]
+      },
+      "light-text-mute": {
+        "role": "neutral",
+        "displayName": "Light · Muted text",
+        "tonalRamp": [
+          "oklch(15% 0.0114 251.2)",
+          "oklch(26% 0.0204 251.2)",
+          "oklch(38% 0.0326 251.2)",
+          "oklch(49% 0.0408 251.2)",
+          "oklch(61% 0.0408 251.2)",
+          "oklch(72% 0.0318 251.2)",
+          "oklch(84% 0.0188 251.2)",
+          "oklch(95% 0.0073 251.2)"
+        ]
+      },
+      "light-ok": {
+        "role": "neutral",
+        "displayName": "Light · Connected",
+        "tonalRamp": [
+          "oklch(15% 0.0158 251.0)",
+          "oklch(26% 0.0282 251.0)",
+          "oklch(38% 0.0451 251.0)",
+          "oklch(49% 0.0564 251.0)",
+          "oklch(61% 0.0564 251.0)",
+          "oklch(72% 0.0440 251.0)",
+          "oklch(84% 0.0260 251.0)",
+          "oklch(95% 0.0102 251.0)"
+        ]
+      },
+      "light-info": {
+        "role": "secondary",
+        "displayName": "Light · Active slot",
+        "tonalRamp": [
+          "oklch(15% 0.0449 258.8)",
+          "oklch(26% 0.0801 258.8)",
+          "oklch(38% 0.1282 258.8)",
+          "oklch(49% 0.1603 258.8)",
+          "oklch(61% 0.1603 258.8)",
+          "oklch(72% 0.1250 258.8)",
+          "oklch(84% 0.0737 258.8)",
+          "oklch(95% 0.0289 258.8)"
+        ]
+      },
+      "light-warn": {
+        "role": "secondary",
+        "displayName": "Light · Warning",
+        "tonalRamp": [
+          "oklch(15% 0.0407 49.0)",
+          "oklch(26% 0.0728 49.0)",
+          "oklch(38% 0.1164 49.0)",
+          "oklch(49% 0.1455 49.0)",
+          "oklch(61% 0.1455 49.0)",
+          "oklch(72% 0.1135 49.0)",
+          "oklch(84% 0.0669 49.0)",
+          "oklch(95% 0.0262 49.0)"
+        ]
+      },
+      "light-bad": {
+        "role": "secondary",
+        "displayName": "Light · Failure",
+        "tonalRamp": [
+          "oklch(15% 0.0602 27.3)",
+          "oklch(26% 0.1076 27.3)",
+          "oklch(38% 0.1721 27.3)",
+          "oklch(49% 0.2152 27.3)",
+          "oklch(61% 0.2152 27.3)",
+          "oklch(72% 0.1678 27.3)",
+          "oklch(84% 0.0990 27.3)",
+          "oklch(95% 0.0387 27.3)"
+        ]
+      },
+      "white": {
+        "role": "neutral",
+        "displayName": "White",
+        "tonalRamp": [
+          "oklch(15% 0.0000 146.3)",
+          "oklch(26% 0.0000 146.3)",
+          "oklch(38% 0.0000 146.3)",
+          "oklch(49% 0.0000 146.3)",
+          "oklch(61% 0.0000 146.3)",
+          "oklch(72% 0.0000 146.3)",
+          "oklch(84% 0.0000 146.3)",
+          "oklch(95% 0.0000 146.3)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "detail": {
+        "displayName": "Detail",
+        "purpose": "Selected slot identifier"
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Box overview heading"
+      },
+      "bay": {
+        "displayName": "Bay",
+        "purpose": "Physical slot identifier"
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Dialog title"
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Labels and values"
+      },
+      "button": {
+        "displayName": "Button",
+        "purpose": "Standard action"
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Comparison result"
+      },
+      "reading": {
+        "displayName": "Reading",
+        "purpose": "Connection value"
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-1",
+        "value": "0 1px 0 rgba(255,255,255,0.03) inset, 0 8px 24px rgba(0,0,0,0.35)",
+        "purpose": "Supporting panels"
+      },
+      {
+        "name": "shadow-pop",
+        "value": "0 12px 36px rgba(0,0,0,0.5)",
+        "purpose": "Dialogs and drawer"
+      },
+      {
+        "name": "light-shadow-1",
+        "value": "0 1px 2px rgba(51, 65, 85, 0.04), 0 8px 24px rgba(51, 65, 85, 0.06)",
+        "purpose": "Supporting panels"
+      },
+      {
+        "name": "light-shadow-pop",
+        "value": "0 16px 40px rgba(51, 65, 85, 0.12)",
+        "purpose": "Dialogs and drawer"
+      }
+    ],
+    "motion": [
+      {
+        "name": "hover",
+        "value": "150ms ease",
+        "purpose": "Button background"
+      },
+      {
+        "name": "press",
+        "value": "50ms ease",
+        "purpose": "Button displacement"
+      },
+      {
+        "name": "drawer",
+        "value": "180ms ease-out",
+        "purpose": "Drawer entrance"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "comparison",
+        "value": "900px"
+      },
+      {
+        "name": "connections",
+        "value": "820px"
+      },
+      {
+        "name": "bays",
+        "value": "720px"
+      },
+      {
+        "name": "audit-evidence",
+        "value": "520px"
+      },
+      {
+        "name": "compact",
+        "value": "360px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Button Primary",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Map spool.",
+      "html": "<button type=\"button\" class=\"ds-primary\">Map spool</button>",
+      "css": ".ds-primary{display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  padding: 9px 14px;\n  border: 1px solid transparent;\n  background: var(--accent, #2865dc); color: #fff;\n  font-weight: 700; font-size: 13px;\n  border-radius: 10px;\n  cursor: pointer;\n  transition: background .15s ease, transform .05s ease, opacity .15s ease;font-family:var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);}.ds-primary:hover{background: var(--accent-2, #3978ed);}.ds-primary:focus-visible{outline:none;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}.ds-primary:active{transform:translateY(1px)}.ds-primary:disabled{opacity:.45;cursor:not-allowed}"
+    },
+    {
+      "name": "Button Secondary",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Change spool.",
+      "html": "<button type=\"button\" class=\"ds-secondary\">Change spool</button>",
+      "css": ".ds-secondary{display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  padding: 9px 14px;\n  border: 1px solid transparent;\n  background: var(--accent, #2865dc); color: #fff;\n  font-weight: 700; font-size: 13px;\n  border-radius: 10px;\n  cursor: pointer;\n  transition: background .15s ease, transform .05s ease, opacity .15s ease;font-family:var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);background: var(--surface-2, #1a202a); color: var(--text, #f2f4f8); border-color: var(--line, #35404f);}.ds-secondary:hover{background: var(--surface-3, #252e3a);}.ds-secondary:focus-visible{outline:none;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}.ds-secondary:active{transform:translateY(1px)}.ds-secondary:disabled{opacity:.45;cursor:not-allowed}"
+    },
+    {
+      "name": "Button Ghost",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Local weight.",
+      "html": "<button type=\"button\" class=\"ds-ghost\">Local weight</button>",
+      "css": ".ds-ghost{display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  padding: 9px 14px;\n  border: 1px solid transparent;\n  background: var(--accent, #2865dc); color: #fff;\n  font-weight: 700; font-size: 13px;\n  border-radius: 10px;\n  cursor: pointer;\n  transition: background .15s ease, transform .05s ease, opacity .15s ease;font-family:var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);background: transparent; color: var(--text-dim, #c3cbd7); border-color: var(--line, #35404f);}.ds-ghost:hover{background: var(--surface-2, #1a202a); color: var(--text, #f2f4f8);}.ds-ghost:focus-visible{outline:none;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}.ds-ghost:active{transform:translateY(1px)}.ds-ghost:disabled{opacity:.45;cursor:not-allowed}"
+    },
+    {
+      "name": "Button Danger",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Clear data.",
+      "html": "<button type=\"button\" class=\"ds-danger\">Clear data</button>",
+      "css": ".ds-danger{display: inline-flex; align-items: center; justify-content: center; gap: 6px;\n  padding: 9px 14px;\n  border: 1px solid transparent;\n  background: var(--accent, #2865dc); color: #fff;\n  font-weight: 700; font-size: 13px;\n  border-radius: 10px;\n  cursor: pointer;\n  transition: background .15s ease, transform .05s ease, opacity .15s ease;font-family:var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);background: transparent; color: var(--bad, #F87171); border-color: var(--bad-line, rgba(248,113,113,0.32));}.ds-danger:hover{background: var(--bad-bg, rgba(248,113,113,0.10));}.ds-danger:focus-visible{outline:none;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}.ds-danger:active{transform:translateY(1px)}.ds-danger:disabled{opacity:.45;cursor:not-allowed}"
+    },
+    {
+      "name": "Field",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "Search inventory.",
+      "html": "<input class=\"ds-field\" type=\"search\" aria-label=\"Search inventory\" value=\"PLA\">",
+      "css": ".ds-field{width: 100%;\n  padding: 10px 12px;\n  background: var(--surface-2, #1a202a);\n  color: var(--text, #f2f4f8);\n  border: 1px solid var(--line, #35404f);\n  border-radius: 10px;\n  font:14px/1.45 var(--font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);\n  font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);}.ds-field:focus{border-color:var(--accent, #2865dc)}.ds-field:focus-visible{outline:none;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}"
+    },
+    {
+      "name": "Navigation Selected",
+      "kind": "nav",
+      "refersTo": "navigation-selected",
+      "description": "Current page and settings access.",
+      "html": "<nav class=\"ds-nav\" aria-label=\"Main navigation\">\n      <button type=\"button\" class=\"ds-item ds-current\" aria-current=\"page\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4\"/></svg>Slots</button>\n      <button type=\"button\" class=\"ds-item\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6\"/></svg>Prints</button>\n      <button type=\"button\" class=\"ds-item\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2\"/></svg>Settings</button>\n    </nav>",
+      "css": ".ds-nav{display:flex;flex-wrap:wrap;gap:8px;background:var(--bg, #0c0f14);font:14px/1.45 var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif)}.ds-item{display:inline-flex; align-items:center; gap:8px; border:0; border-radius:9px; background:transparent; color:var(--text, #f2f4f8); font:inherit; font-weight:700; padding:9px 18px; cursor:pointer;}.ds-item svg{width:24px;height:24px}.ds-current{background:var(--accent, #2865dc);color:white}.ds-item:focus-visible{outline:3px solid var(--accent-line, #58a9fc);outline-offset:2px;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}@media(max-width:720px){.ds-item{padding:8px 10px}}"
+    },
+    {
+      "name": "Difference",
+      "kind": "chip",
+      "refersTo": "difference",
+      "description": "Confirmed color discrepancy.",
+      "html": "<span class=\"ds-diff\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 3 2 21h20L12 3Zm0 6v5m0 3v1\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>Color differs</span>",
+      "css": ".ds-diff{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;border:1px solid currentColor;color:var(--warn, #F59E0B);font:700 12px/1.45 var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif)}"
+    },
+    {
+      "name": "Bay",
+      "kind": "card",
+      "refersTo": "bay",
+      "description": "Empty physical slot.",
+      "html": "<button type=\"button\" class=\"ds-bay\" aria-pressed=\"false\"><strong>1D</strong><svg viewBox=\"0 0 240 240\" aria-hidden=\"true\"><circle cx=\"120\" cy=\"120\" r=\"108\"/><circle cx=\"120\" cy=\"120\" r=\"102\"/><circle cx=\"120\" cy=\"120\" r=\"38\"/><circle cx=\"120\" cy=\"120\" r=\"32\"/><path d=\"M120 82 L120 15\" transform=\"rotate(30 120 120)\"/><path d=\"M120 82 L120 15\" transform=\"rotate(90 120 120)\"/><path d=\"M120 82 L120 15\" transform=\"rotate(150 120 120)\"/><path d=\"M120 82 L120 15\" transform=\"rotate(210 120 120)\"/><path d=\"M120 82 L120 15\" transform=\"rotate(270 120 120)\"/><path d=\"M120 82 L120 15\" transform=\"rotate(330 120 120)\"/></svg><span>Empty</span></button>",
+      "css": ".ds-bay{position:relative; display:flex; flex-direction:column; align-items:stretch; min-width:0; padding:16px; text-align:left; background:var(--surface-1, #141921); color:var(--text, #f2f4f8); border:1px solid var(--line-strong, #566171); border-radius:12px; font:14px/1.45 var(--font-ui, 'Inter', ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif); cursor:pointer;width:min(100%,300px)}.ds-bay strong{font-size:24px; line-height:1; font-weight:800;}.ds-bay svg{width:min(100%, 240px); height:auto; margin:10px auto 14px; display:block;fill:none; stroke:#758293; stroke-width:2;}.ds-bay span{text-align:center; font-size:18px; font-weight:700; padding:10px;}.ds-bay:hover{border-color:var(--accent-line, #58a9fc)}.ds-bay[aria-pressed=true]{border:3px solid var(--accent-line, #58a9fc); padding:14px; background:var(--accent-bg, #182946);}.ds-bay:focus-visible{outline:3px solid var(--accent-line, #58a9fc);outline-offset:2px;box-shadow:var(--focus, 0 0 0 2px #77b7ff, 0 0 0 4px #1a385f)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Printer Control Panel",
+    "overview": "The owner can look from a physical feeder to the screen and find the same slot by position and ID. Large wound reels show filament color. Aligned rows underneath give the owner material, spool ID and remaining weight in a consistent order.\n\nGraphite keeps the reels distinct in low light. Blue shows where the owner is working. A difference stays visible in amber even when the owner selects that slot.",
+    "keyCharacteristics": [
+      "Physical slot order and repeated IDs",
+      "Neutral surfaces with blue selection outlines",
+      "Source labels beside color swatches",
+      "Explicit results for incomplete comparisons"
+    ],
+    "rules": [
+      {
+        "name": "The Filament Color Rule",
+        "body": "Use inventory color for a mapped reel and reported color for an unmapped, present reel. Keep comparison results separate from the reel color.",
+        "section": "colors"
+      },
+      {
+        "name": "The Alignment Rule",
+        "body": "Align each bay value to the right of its label and use bold weight for the value. Keep the unit with the measurement.",
+        "section": "typography"
+      }
+    ],
+    "dos": [
+      "Do preserve physical order when wrapping bays onto multiple rows.",
+      "Do show the printer report and inventory assignment with separate labels and swatches.",
+      "Do distinguish a preview from a confirmed printer write."
+    ],
+    "donts": [
+      "Don't infer a match from missing material or color data.",
+      "Don't use selection to indicate which slot is printing.",
+      "Don't hide a mapping when the printer reports an empty slot."
+    ]
+  }
+}
