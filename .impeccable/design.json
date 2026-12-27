@@ -659,7 +659,7 @@
   ],
   "narrative": {
     "northStar": "The Printer Control Panel",
-    "overview": "The owner can look from a physical feeder to the screen and find the same slot by position and ID. Large wound reels show filament color. Aligned rows underneath give the owner material, spool ID and remaining weight in a consistent order.\n\nGraphite keeps the reels distinct in low light. Blue shows where the owner is working. A difference stays visible in amber even when the owner selects that slot.",
+    "overview": "The owner can look from a physical feeder to the screen and find the same slot by position and ID. Large wound reels show filament color. Full-width rows show material, spool ID and remaining weight. The comparison badge sits below the rows, aligned to the left.\n\nGraphite keeps the reels distinct in low light. Blue shows where the owner is working. A difference stays visible in amber even when the owner selects that slot.",
     "keyCharacteristics": [
       "Physical slot order and repeated IDs",
       "Neutral surfaces with blue selection outlines",
