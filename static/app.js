@@ -278,6 +278,11 @@ function buildSlotCard(state, slots, sid) {
     el("span", { class: "slot-id", text: sid }),
     el("span", { class: mapped ? "chip chip-ok" : "chip chip-muted", text: mapped ? "mapped" : "unmapped" }),
   ]);
+  const actualCfs = state.cfs_connected === true ? state.cfs_slots?.[sid] : null;
+  if (spool && actualCfs?.present === true && normalizeColor(actualCfs.color, "") && spoolColor(spool, "") && actualCfs.material && spoolMaterial(spool) !== "—") {
+    const same = normalizeColor(actualCfs.color, "") === spoolColor(spool, "") && String(actualCfs.material).toUpperCase() === spoolMaterial(spool);
+    idRow.appendChild(el("span", { class: same ? "chip chip-ok" : "chip chip-muted", text: same ? "CFS matches" : "CFS differs" }));
+  }
   main.appendChild(idRow);
 
   if (spool) {
@@ -350,6 +355,7 @@ function buildSlotCard(state, slots, sid) {
       } },
     });
     actions.appendChild(clearBtn);
+    actions.appendChild(el("button", { class: "btn btn-secondary btn-mini", text: "Configure CFS", attrs: { type: "button" }, on: { click: (ev) => { ev.stopPropagation(); openCfsMaterial(sid, Number(mapped)); } } }));
   }
   const bookBtn = el("button", {
     class: "btn btn-ghost btn-mini",
@@ -364,6 +370,77 @@ function buildSlotCard(state, slots, sid) {
   card.dataset.slot = sid;
   return card;
 }
+
+let cfsEditorGeneration = 0;
+/* Printer metadata is applied only after a fresh, single-use preview. */
+async function openCfsMaterial(slot, spoolId) {
+  const modal = $("cfsMaterialModal"), profile = $("cfsMaterialProfile");
+  const status = $("cfsMaterialStatus"), preview = $("cfsMaterialPreview"), apply = $("cfsMaterialApply");
+  let token = null, revision = 0;
+  const generation = ++cfsEditorGeneration;
+  const active = () => generation === cfsEditorGeneration && !modal.hidden;
+  const save = $("cfsMaterialSaveProfile"), previewButton = $("cfsMaterialPreviewButton");
+  save.disabled = true; previewButton.disabled = true; profile.disabled = true;
+  save.onclick = null; previewButton.onclick = null; apply.onclick = null;
+  $("cfsMaterialHistory").textContent = "";
+  modal.hidden = false;
+  $("cfsMaterialTitle").textContent = `Configure CFS ${slot}`;
+  $("cfsMaterialSub").textContent = `Mapped spool #${spoolId}`;
+  status.textContent = "Loading printer material library…";
+  preview.textContent = ""; apply.hidden = true; profile.innerHTML = "";
+  const close = () => { modal.hidden = true; token = null; cfsEditorGeneration++; };
+  $("cfsMaterialClose").onclick = close; $("cfsMaterialBackdrop").onclick = close;
+  profile.onchange = () => { revision++; token = null; apply.hidden = true; preview.textContent = ""; save.disabled = !profile.value; previewButton.disabled = !profile.value; };
+  try {
+    const data = (await getJson(`/api/ui/cfs-materials/${encodeURIComponent(slot)}`)).result;
+    if (!active()) return;
+    const spool = findSpool(spoolId), filamentId = spool?.filament?.id;
+    const matching = data.profiles.filter(p => p.type.toUpperCase() === spoolMaterial(spool));
+    for (const p of matching) profile.appendChild(el("option", { text: `${p.vendor} · ${p.name} (${p.type})`, attrs: { value: p.rfid } }));
+    let saved = null;
+    if (filamentId) { try { saved = (await getJson(`/api/ui/cfs-materials/preference/${encodeURIComponent(filamentId)}`)).result.profile_id; } catch (_) {} }
+    if (!active()) return;
+    const generic = matching.filter(p => p.vendor.toLowerCase() === "generic" && p.name.toLowerCase() === `generic ${p.type.toLowerCase()}`);
+    profile.value = matching.some(p => p.rfid === saved) ? saved : (generic.length === 1 ? generic[0].rfid : "");
+    if (!profile.value && matching.length) profile.selectedIndex = -1;
+    save.disabled = !profile.value; previewButton.disabled = !profile.value; profile.disabled = !matching.length;
+    status.textContent = data.reason || (!matching.length ? "No compatible printer profile found." : !latestState?.printer_config?.cfs_material_writes ? "Enable CFS material changes in Settings before applying." : "Choose a printer profile and preview the change.");
+    $("cfsMaterialHistory").textContent = (data.history || []).filter(x => x.slot === slot).slice(-3).reverse().map(x => `${fmtTs(x.at)} · ${x.status}: ${x.message || ""}`).join(" | ");
+  } catch (err) { if (active()) status.textContent = err.message; }
+  if (!active()) return;
+  $("cfsMaterialSaveProfile").onclick = async () => {
+    const filamentId = findSpool(spoolId)?.filament?.id;
+    if (!filamentId || !profile.value) { status.textContent = "Filament or profile unavailable."; return; }
+    const selectedProfile = profile.value;
+    try { await postJson("/api/ui/cfs-materials/preference", { slot, spool_id: spoolId, filament_id: filamentId, profile_id: selectedProfile }); if (active() && profile.value === selectedProfile) status.textContent = "Profile saved for this filament."; }
+    catch (err) { if (active() && profile.value === selectedProfile) status.textContent = err.message; }
+  };
+  $("cfsMaterialPreviewButton").onclick = async () => {
+    token = null; apply.hidden = true; status.textContent = "Checking printer and spool…";
+    const currentRevision = ++revision;
+    try {
+      const result = (await postJson("/api/ui/cfs-materials/preview", { slot, spool_id: spoolId, profile_id: profile.value })).result;
+      if (!active() || revision !== currentRevision) return;
+      token = result.token;
+      preview.textContent = "";
+      for (const [label, value] of [["Current", result.current], ["New", result.desired]]) {
+        const color = value.color?.replace(/^#0([0-9a-f]{6})$/i, "#$1") || "";
+        const swatch = el("span", { class: "spool-mini-swatch", style: { background: normalizeColor(color, "transparent") } });
+        preview.appendChild(el("div", { class: "cfs-preview-row" }, [el("strong", { text: label }), swatch,
+          el("span", { text: `${value.vendor || "—"} · ${value.name || "—"} · ${value.type || "—"} · ${color || "—"} · ${value.minTemp}–${value.maxTemp} °C · PA ${value.pressure}` })]));
+      }
+      status.textContent = result.matches ? "Already matches; no printer change needed." : "Review the change before applying.";
+      apply.hidden = result.matches;
+    } catch (err) { if (active() && revision === currentRevision) status.textContent = err.message; }
+  };
+  apply.onclick = async () => {
+    if (!token) return;
+    const selected = token; token = null; apply.hidden = true; status.textContent = "Applying and checking readback…";
+    try { const result = (await postJson("/api/ui/cfs-materials/apply", { token: selected })).result; if (active()) status.textContent = result.message; }
+    catch (err) { if (active()) status.textContent = err.message; }
+  };
+}
+
 
 /* ---------- modals: spool bookkeeping ---------- */
 
@@ -411,6 +488,9 @@ async function openSpoolmanPicker(slotId) {
   spoolmanPickerSlot = slotId;
   spoolmanPickerOpen = true;
   const modal = $("spoolmanPickerModal");
+  $("cfsConfigureAfterMapping").checked = false;
+  $("cfsAutoApplyMapping").checked = localStorage.getItem("cfsAutoApplyMapping") === "1";
+  $("cfsAutoApplyMapping").onchange = (e) => localStorage.setItem("cfsAutoApplyMapping", e.target.checked ? "1" : "0");
   $("spoolmanPickerTitle").textContent = "Select Spoolman spool";
   $("spoolmanPickerSub").textContent = `for CFS slot ${slotId}`;
   const search = $("spoolmanPickerSearch");
@@ -452,9 +532,21 @@ function renderSpoolmanPickerList() {
       attrs: { type: "button", role: "option" },
       on: { click: async () => {
         if (!spoolmanPickerSlot) return;
-        await postJson("/api/ui/spoolman/mapping", { slot: spoolmanPickerSlot, spool_id: Number(spool.id) });
+        const slot = spoolmanPickerSlot;
+        const auto = $("cfsAutoApplyMapping").checked;
+        const configure = $("cfsConfigureAfterMapping").checked;
+        const mappingResult = (await postJson("/api/ui/spoolman/mapping", { slot, spool_id: Number(spool.id) })).result;
         closeSpoolmanPicker();
         await tick();
+        if (configure) { await openCfsMaterial(slot, Number(spool.id)); return; }
+        if (auto && mappingResult.mapping_changed === true && spool.filament?.id) {
+          try {
+            const pref = (await getJson(`/api/ui/cfs-materials/preference/${encodeURIComponent(spool.filament.id)}`)).result;
+            if (!pref.profile_id) throw new Error("No saved profile for this filament.");
+            const result = (await postJson("/api/ui/cfs-materials/preview", { slot, spool_id: Number(spool.id), filament_id: spool.filament.id, profile_id: pref.profile_id })).result;
+            if (!result.matches) await postJson("/api/ui/cfs-materials/apply", { token: result.token });
+          } catch (err) { alert(`Spool mapped; CFS was not confirmed: ${err.message}`); }
+        }
       } },
     }, [
       el("span", { class: "picker-swatch", style: { background: spoolColor(spool) } }),
@@ -481,6 +573,7 @@ function openSettingsModal() {
   $("settingsPollInterval").value      = cfg.poll_interval_sec ?? 5;
   $("settingsFilamentDiameter").value  = cfg.filament_diameter_mm ?? 1.75;
   $("settingsCfsAutosync").checked     = cfg.cfs_autosync === true;
+  $("settingsCfsMaterialWrites").checked = cfg.cfs_material_writes === true;
   $("settingsDebugMode").checked       = isDebugMode();
 
   $("settingsSpoolmanUrl").value        = scfg.url || "";
@@ -586,6 +679,7 @@ function initSettings() {
         poll_interval_sec:    Number($("settingsPollInterval").value || 5),
         filament_diameter_mm: Number($("settingsFilamentDiameter").value || 1.75),
         cfs_autosync:         Boolean($("settingsCfsAutosync").checked),
+        cfs_material_writes: Boolean($("settingsCfsMaterialWrites").checked),
       });
       const spoolmanPayload = {
         url:               $("settingsSpoolmanUrl").value || "",
@@ -1338,7 +1432,8 @@ function initClearAccounting() {
 function initKeyboard() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
-    if (spoolmanPickerOpen) closeSpoolmanPicker();
+    if (!$('cfsMaterialModal')?.hidden) $('cfsMaterialClose').click();
+    else if (spoolmanPickerOpen) closeSpoolmanPicker();
     else if (settingsModalOpen) closeSettingsModal();
     else if (spoolModalOpen) closeSpoolModal();
     else if (!$("auditModal")?.hidden) closeAuditModal();

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
+import cfs_materials
+from pydantic import BaseModel, StrictBool
 import heapq
 import json
 import math
@@ -226,6 +229,7 @@ def _normalize_printer_config(cfg: dict) -> dict:
         "poll_interval_sec": 5.0,
         "filament_diameter_mm": 1.75,
         "cfs_autosync": bool(raw.get("cfs_autosync", False)),
+        "cfs_material_writes": raw.get("cfs_material_writes") is True,
     }
     try:
         poll_raw = raw.get("poll_interval_sec", 5)
@@ -2398,6 +2402,8 @@ def _update_spoolman_config(update: dict) -> dict:
         if key in update and update[key] is not None:
             raw[key] = update[key]
     cfg["spoolman"] = _normalize_spoolman_config({"spoolman": raw})
+    if cfg["spoolman"]["url"] != spool_cfg["url"]:
+        cfg.pop("cfs_profile_preferences", None)
     _write_json_atomic(CONFIG_PATH, cfg)
     return _normalize_spoolman_config(cfg)
 
@@ -2408,10 +2414,12 @@ def _update_printer_config(update: dict) -> dict:
     if not isinstance(cfg, dict):
         cfg = {}
     raw = dict(cfg)
-    for key in ("moonraker_url", "poll_interval_sec", "filament_diameter_mm", "cfs_autosync"):
+    for key in ("moonraker_url", "poll_interval_sec", "filament_diameter_mm", "cfs_autosync", "cfs_material_writes"):
         if key in update and update[key] is not None:
             raw[key] = update[key]
     normalized = _normalize_printer_config(raw)
+    if normalized["moonraker_url"] != _normalize_printer_config(cfg)["moonraker_url"]:
+        cfg.pop("cfs_profile_preferences", None)
     cfg.update(normalized)
     cfg.setdefault("spoolman", _default_spoolman_config())
     _write_json_atomic(CONFIG_PATH, cfg)
@@ -3928,10 +3936,264 @@ def api_ui_spoolman_config(req: UiSpoolmanConfigRequest) -> ApiResponse:
     return ApiResponse(result=_ui_state_dict(st))
 
 
+# Tokens are process-local, single-use, and expire quickly. A restart invalidates previews.
+CFS_PREVIEWS = {}
+CFS_OPERATION_LOCK = threading.RLock()
+CFS_HISTORY_PATH = DATA_DIR / "cfs_material_history.json"
+
+class CfsPreviewRequest(BaseModel):
+    slot: str
+    spool_id: int
+    profile_id: str
+    filament_id: Optional[int] = None
+
+class CfsPreferenceRequest(BaseModel):
+    slot: str
+    spool_id: int
+    filament_id: int
+    profile_id: str
+
+
+def _cfs_save_preference(req: CfsPreferenceRequest) -> ApiResponse:
+    if req.filament_id <= 0 or not req.profile_id or len(req.profile_id) > 128:
+        raise HTTPException(status_code=400, detail="Invalid filament or profile")
+    with CFS_OPERATION_LOCK:
+        cfg = load_config()
+        base, spool_url, spool, color = _cfs_check_context(cfg, req.slot, req.spool_id)
+        if spool["filament"]["id"] != req.filament_id:
+            raise HTTPException(status_code=400, detail="Filament changed")
+        ws = cfs_materials.connect(_normalize_printer_config(cfg)["moonraker_url"])
+        try:
+            data = cfs_materials.snapshot(ws)
+        finally:
+            ws.close()
+        desired = cfs_materials.target(data, req.slot, req.profile_id, color)
+        if str(spool["filament"].get("material") or "").strip().upper() != desired["type"].strip().upper():
+            raise HTTPException(status_code=400, detail="Material does not match")
+        with CONTROL_LOCK:
+            cfg = load_config()
+            current_spool = _normalize_spoolman_config(cfg)
+            if (current_spool["slot_mappings"].get(req.slot) != req.spool_id
+                    or current_spool["url"] != spool_url
+                    or _normalize_printer_config(cfg)["moonraker_url"] != base
+                    or cfg.get("cfs_material_writes") is not True):
+                raise HTTPException(status_code=400, detail="Printer or mapping changed")
+            prefs = cfg.get("cfs_profile_preferences")
+            prefs = dict(prefs) if isinstance(prefs, dict) else {}
+            prefs[str(req.filament_id)] = req.profile_id
+            cfg["cfs_profile_preferences"] = prefs
+            _write_json_atomic(CONFIG_PATH, cfg)
+    return ApiResponse(result={"saved": True})
+
+
+@app.post("/api/ui/cfs-materials/preference", response_model=ApiResponse)
+def api_cfs_preference(req: CfsPreferenceRequest) -> ApiResponse:
+    try:
+        return _cfs_save_preference(req)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, cfs_materials.CfsError) else "Printer or network communication failed"
+        raise HTTPException(status_code=400, detail=message) from exc
+
+
+@app.get("/api/ui/cfs-materials/preference/{filament_id}", response_model=ApiResponse)
+def api_cfs_get_preference(filament_id: int) -> ApiResponse:
+    cfg = load_config()
+    prefs = cfg.get("cfs_profile_preferences")
+    return ApiResponse(result={"profile_id": prefs.get(str(filament_id)) if isinstance(prefs, dict) else None})
+
+
+class CfsApplyRequest(BaseModel):
+    token: str
+
+
+def _cfs_load_history():
+    try:
+        value = json.loads(CFS_HISTORY_PATH.read_text())
+        return value if isinstance(value, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _cfs_history(entry):
+    entry = dict(entry)
+    for key in ("before", "after"):
+        if isinstance(entry.get(key), dict):
+            entry[key] = {k: v for k, v in entry[key].items() if k in ("rfid", "vendor", "type", "name", "color", "minTemp", "maxTemp", "pressure")}
+    history = _cfs_load_history()
+    if not isinstance(history, list):
+        history = []
+    if entry.get("operation_id"):
+        history = [item for item in history if item.get("operation_id") != entry["operation_id"]]
+    history.append({"at": _now(), **entry})
+    _write_json_atomic(CFS_HISTORY_PATH, history[-100:])
+
+
+def _cfs_check_context(cfg, slot, spool_id):
+    if cfg.get("cfs_material_writes") is not True:
+        raise cfs_materials.CfsError("Printer material writes are disabled in Settings")
+    scfg = _normalize_spoolman_config(cfg)
+    if scfg["slot_mappings"].get(slot) != spool_id:
+        raise cfs_materials.CfsError("Slot mapping changed")
+    if load_state().job_track_name:
+        raise cfs_materials.CfsError("A print is being tracked")
+    base = _normalize_printer_config(cfg)["moonraker_url"]
+    status = _http_get_json(_moonraker_build_url(base, ["print_stats"]))
+    if not isinstance(status, dict) or status.get("error"):
+        raise cfs_materials.CfsError("Moonraker print state unavailable")
+    ps = ((status.get("result") or {}).get("status") or {}).get("print_stats") or {}
+    if ps.get("state") not in ("standby", "complete", "cancelled"):
+        raise cfs_materials.CfsError("Moonraker print state is not confirmed idle")
+    spool = _spoolman_get_spool(spool_id, scfg)
+    if not isinstance(spool, dict) or spool.get("id") != spool_id:
+        raise cfs_materials.CfsError("Mapped spool is unavailable")
+    filament = spool.get("filament") or {}
+    if spool.get("archived") is True or not isinstance(filament, dict) or not isinstance(filament.get("id"), int) or isinstance(filament.get("id"), bool):
+        raise cfs_materials.CfsError("Spool or filament is unavailable")
+    if filament.get("multi_color_hex") or filament.get("multi_color_hexes"):
+        raise cfs_materials.CfsError("Multicolor filament is not supported")
+    color = filament.get("color_hex")
+    if isinstance(color, str) and not color.startswith("#"):
+        color = "#" + color
+    if not isinstance(color, str):
+        raise cfs_materials.CfsError("Spool has no single RGB color")
+    return base, scfg["url"], spool, color
+
+
+@app.get("/api/ui/cfs-materials/{slot}", response_model=ApiResponse)
+def api_cfs_materials(slot: str) -> ApiResponse:
+    try:
+        cfg = load_config()
+        ws = cfs_materials.connect(_normalize_printer_config(cfg)["moonraker_url"])
+        try:
+            data = cfs_materials.snapshot(ws)
+        finally:
+            ws.close()
+        box, material = cfs_materials.select(data, slot)
+        try:
+            cfs_materials.editable(data, slot)
+            reason = ""
+        except cfs_materials.CfsError as exc:
+            reason = str(exc)
+        return ApiResponse(result={"slot": {k: material.get(k) for k in ("id", "state", "rfid", "vendor", "type", "name", "color", "minTemp", "maxTemp", "pressure")}, "profiles": cfs_materials.profiles(data), "reason": reason,
+                                   "history": [h for h in _cfs_load_history() if h.get("slot") == slot][-20:]})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc) if isinstance(exc, cfs_materials.CfsError) else "Printer status unavailable") from exc
+
+
+@app.post("/api/ui/cfs-materials/preview", response_model=ApiResponse)
+def api_cfs_preview(req: CfsPreviewRequest) -> ApiResponse:
+    try:
+        with CFS_OPERATION_LOCK:
+            cfg = load_config()
+            base, spool_url, spool, color = _cfs_check_context(cfg, req.slot, req.spool_id)
+            if req.filament_id is not None and spool["filament"]["id"] != req.filament_id:
+                raise cfs_materials.CfsError("Filament changed")
+            ws = cfs_materials.connect(base)
+            try:
+                data = cfs_materials.snapshot(ws)
+            finally:
+                ws.close()
+            desired = cfs_materials.target(data, req.slot, req.profile_id, color)
+            current = cfs_materials.select(data, req.slot)[1]
+            if str((spool.get("filament") or {}).get("material") or "").strip().upper() != desired["type"].strip().upper():
+                raise cfs_materials.CfsError("Printer profile material does not match the spool")
+            token = secrets.token_urlsafe(32)
+            now = _now()
+            for key in list(CFS_PREVIEWS):
+                if CFS_PREVIEWS[key]["expires"] < now:
+                    del CFS_PREVIEWS[key]
+            CFS_PREVIEWS[token] = {"expires": now + 60, "base": base, "spool_url": spool_url,
+                "slot": req.slot, "spool_id": req.spool_id, "profile_id": req.profile_id,
+                "spool": cfs_materials.fingerprint(spool), "current": cfs_materials.fingerprint(current), "desired": desired}
+            return ApiResponse(result={"token": token, "current": current, "desired": desired,
+                                       "matches": cfs_materials.matches(current, desired)})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc) if isinstance(exc, cfs_materials.CfsError) else "Printer or network communication failed") from exc
+
+
+@app.post("/api/ui/cfs-materials/apply", response_model=ApiResponse)
+def api_cfs_apply(req: CfsApplyRequest) -> ApiResponse:
+    entry = {"status": "error", "operation_id": secrets.token_hex(12)}
+    update_locked = False
+    try:
+        with CFS_OPERATION_LOCK:
+            update_locked = APP_UPDATE_LOCK.acquire(blocking=False)
+            if not update_locked:
+                raise cfs_materials.CfsError("Application update in progress")
+            preview = CFS_PREVIEWS.pop(req.token, None)
+            if not preview or preview["expires"] < _now():
+                raise cfs_materials.CfsError("Preview expired; preview again")
+            entry.update(slot=preview["slot"], spool_id=preview["spool_id"])
+            cfg = load_config()
+            base, spool_url, spool, color = _cfs_check_context(cfg, preview["slot"], preview["spool_id"])
+            if base != preview["base"] or spool_url != preview["spool_url"] or cfs_materials.fingerprint(spool) != preview["spool"]:
+                raise cfs_materials.CfsError("Printer or spool changed; preview again")
+            ws = cfs_materials.connect(base)
+            try:
+                data = cfs_materials.snapshot(ws)
+                snapshot_at = time.monotonic()
+                desired = cfs_materials.target(data, preview["slot"], preview["profile_id"], color)
+                current = cfs_materials.select(data, preview["slot"])[1]
+                if str((spool.get("filament") or {}).get("material") or "").strip().upper() != desired["type"].strip().upper():
+                    raise cfs_materials.CfsError("Printer profile material does not match the spool")
+                if desired != preview["desired"] or cfs_materials.fingerprint(current) != preview["current"]:
+                    raise cfs_materials.CfsError("Slot or material profile changed; preview again")
+                # Serialize the final local checks and dispatch against configuration changes.
+                with CONTROL_LOCK, STATE_LOCK:
+                    latest = load_config()
+                    latest_spool = _normalize_spoolman_config(latest)
+                    if (time.monotonic() - snapshot_at > 1 or _now() >= preview["expires"] or latest.get("cfs_material_writes") is not True
+                            or _normalize_printer_config(latest)["moonraker_url"] != base
+                            or latest_spool["url"] != spool_url
+                            or latest_spool["slot_mappings"].get(preview["slot"]) != preview["spool_id"]
+                            or load_state().job_track_name):
+                        raise cfs_materials.CfsError("Printer, mapping, or tracking changed; preview again")
+                    if cfs_materials.matches(current, desired):
+                        entry.update(status="unchanged", message="Already matches")
+                    else:
+                        entry.update(status="uncertain", message="Write may be sent; confirmation unavailable", before=current, after=desired)
+                        _cfs_history(entry)
+                        cfs_materials.send(ws, desired)
+                if entry["status"] == "uncertain":
+                    confirmed = False
+                    for attempt in range(3):
+                        if attempt:
+                            time.sleep(0.25)
+                        verify_ws = cfs_materials.connect(base)
+                        try:
+                            fresh = cfs_materials.snapshot(verify_ws)
+                        finally:
+                            verify_ws.close()
+                        if cfs_materials.matches(cfs_materials.editable(fresh, preview["slot"]), desired):
+                            confirmed = True
+                            break
+                    if not confirmed:
+                        raise cfs_materials.CfsError("Write sent but readback does not match")
+                    entry.update(status="applied", message="Confirmed by printer", before=current, after=desired)
+            finally:
+                ws.close()
+            _cfs_history(entry)
+            return ApiResponse(result=entry)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, cfs_materials.CfsError) else "Printer or network communication failed"
+        entry["message"] = message if entry["status"] != "uncertain" else "Write may have been sent; check printer before trying again: " + message
+        _cfs_history(entry)
+        raise HTTPException(status_code=400, detail=entry["message"]) from exc
+    finally:
+        if update_locked:
+            APP_UPDATE_LOCK.release()
+
+
 @app.post("/api/ui/spoolman/mapping", response_model=ApiResponse)
 def api_ui_spoolman_mapping(req: UiSpoolmanMappingRequest) -> ApiResponse:
-    _update_spoolman_mapping(req.slot, req.spool_id)
-    return ApiResponse(result=_ui_state_dict(load_state()))
+    with CONTROL_LOCK:
+        previous = _normalize_spoolman_config(load_config())["slot_mappings"].get(req.slot)
+        _update_spoolman_mapping(req.slot, req.spool_id)
+        result = _ui_state_dict(load_state())
+        result["mapping_changed"] = previous != req.spool_id
+    return ApiResponse(result=result)
 
 
 @app.post("/api/ui/spoolman/test", response_model=ApiResponse)

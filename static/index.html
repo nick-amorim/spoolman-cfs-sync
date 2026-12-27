@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
     <title>spoolman-cfs-sync</title>
-    <link rel="stylesheet" href="/static/style.css?v=audit-fix-1" />
+    <link rel="stylesheet" href="/static/style.css?v=cfs-materials-2" />
   </head>
   <body>
     <!-- ===== Top app bar ===== -->
@@ -165,8 +165,24 @@
         <div class="modal-body">
           <input id="spoolmanPickerSearch" class="search-input" type="search"
                  placeholder="Search filament, material, vendor, or spool ID" autocomplete="off" />
+          <label class="toggle-row"><input id="cfsConfigureAfterMapping" type="checkbox" /><span><strong>Configure CFS after mapping</strong></span></label>
+          <label class="toggle-row"><input id="cfsAutoApplyMapping" type="checkbox" /><span><strong>Apply saved CFS profile when mapping a different spool</strong><em>Requires printer writes and a saved filament profile.</em></span></label>
           <div id="spoolmanPickerStatus" class="picker-status">&mdash;</div>
           <div id="spoolmanPickerList" class="picker-list" role="listbox"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="cfsMaterialModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="cfsMaterialTitle">
+      <div class="modal-backdrop" id="cfsMaterialBackdrop"></div>
+      <div class="modal-panel">
+        <header class="modal-head"><div><h3 class="modal-title" id="cfsMaterialTitle">Configure CFS slot</h3><div id="cfsMaterialSub" class="modal-sub"></div></div><button id="cfsMaterialClose" class="modal-close" aria-label="Close">&times;</button></header>
+        <div class="modal-body">
+          <div id="cfsMaterialStatus" class="form-status" role="status"></div>
+          <div class="form-row"><label for="cfsMaterialProfile">Printer material profile</label><select id="cfsMaterialProfile"></select></div>
+          <div id="cfsMaterialPreview" class="form-actions-meta"></div>
+          <div class="form-actions"><button id="cfsMaterialSaveProfile" class="btn btn-secondary" type="button">Save profile for filament</button><button id="cfsMaterialPreviewButton" class="btn btn-secondary" type="button">Preview</button><button id="cfsMaterialApply" class="btn" type="button" hidden>Apply to printer</button></div>
+          <div id="cfsMaterialHistory" class="form-actions-meta"></div>
         </div>
       </div>
     </div>
@@ -225,6 +241,7 @@
                 <em>Overwrites local slot metadata when the CFS reports new values.</em>
               </span>
             </label>
+            <label class="toggle-row"><input id="settingsCfsMaterialWrites" type="checkbox" /><span><strong>Allow CFS material changes</strong><em>Enables confirmed printer slot edits.</em></span></label>
           </section>
 
           <!-- Spoolman -->
@@ -314,6 +331,6 @@
     </div>
 
     <script src="/static/audit-actions.js?v=1"></script>
-    <script src="/static/app.js?v=audit-policy-2"></script>
+    <script src="/static/app.js?v=cfs-materials-1"></script>
   </body>
 </html>
